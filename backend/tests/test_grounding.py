@@ -300,6 +300,115 @@ class TestGroundingVerifier:
         assert stats.ungrounded == 1
         assert directives[1]["grounding_status"] == "ungrounded"
 
+    def test_rejects_boundary_leading_negation_fuzzy_and_exact(self):
+        pages = [
+            "Whereas the petitioner appeared. No coercive steps shall be taken against the petitioner until further orders by this court.",
+        ]
+        directives = [
+            {
+                "directive_text": "Take all coercive steps against petitioner.",
+                "source_page": 1,
+                "source_quote": "All coercive steps shall be taken against the petitioner until further orders",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            },
+            {
+                "directive_text": "Take coercive steps against petitioner.",
+                "source_page": 1,
+                "source_quote": "coercive steps shall be taken against the petitioner until further orders",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            },
+        ]
+        stats = ground_directives_against_pdf(directives, pages_text=pages, extraction_mode="text")
+        assert stats.ungrounded == 2
+        assert stats.verified == 0
+        for d in directives:
+            assert d["grounding_status"] == "ungrounded"
+            assert d["ambiguity_flag"] is True
+
+    def test_rejects_boundary_trailing_condition_fuzzy_and_exact(self):
+        pages = [
+            "The authority shall submit the compliance report before the court unless stayed by the Division Bench.",
+        ]
+        directives = [
+            {
+                "directive_text": "Submit compliance report forthwith.",
+                "source_page": 1,
+                "source_quote": "The authority shall submit the compliance report before the court forthwith",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            },
+            {
+                "directive_text": "Submit compliance report.",
+                "source_page": 1,
+                "source_quote": "The authority shall submit the compliance report before the court",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            },
+        ]
+        stats = ground_directives_against_pdf(directives, pages_text=pages, extraction_mode="text")
+        assert stats.ungrounded == 2
+        assert stats.verified == 0
+        for d in directives:
+            assert d["grounding_status"] == "ungrounded"
+            assert d["ambiguity_flag"] is True
+
+    def test_preceding_sentence_negation_does_not_falsely_reject_valid_quote(self):
+        pages = [
+            "The stay is not granted. The authority shall submit the compliance report within four weeks.",
+        ]
+        directives = [
+            {
+                "directive_text": "Submit compliance report within four weeks.",
+                "source_page": 1,
+                "source_quote": "The authority shall submit the compliance report within four weeks.",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            }
+        ]
+        stats = ground_directives_against_pdf(directives, pages_text=pages, extraction_mode="text")
+        assert stats.verified == 1
+        assert directives[0]["grounding_status"] == "verified"
+        assert directives[0]["ambiguity_flag"] is False
+
+    def test_fuzzy_grounding_76_pages_shared_vocabulary_fast_and_accurate(self):
+        import time
+
+        shared_vocab = (
+            "The municipal commissioner shall complete desilting northern feeder canal six weeks "
+            "compliance report inspection lake stormwater drain remediation committee proceedings "
+            "affidavit submission hearing respondent petitioner monitoring station industrial unit "
+            "environmental clearance buffer zone boundary authority district collector action plan "
+        )
+        # 76 pages of ~360 words each sharing ALL quote vocabulary scattered across every page
+        filler_words = shared_vocab.split()
+        # Shuffle/interleave words on filler pages so every token exists on every page without forming the quote
+        interleaved = " ".join(filler_words[::2] + filler_words[1::2])
+        filler_page = " ".join([interleaved] * 10)
+        pages = [filler_page for _ in range(76)]
+        pages[19] = (
+            f"{' '.join([interleaved] * 5)} "
+            "The municipal commissioner shall complete desilting of the northern feeder canal within six weeks. "
+            f"{' '.join([interleaved] * 5)}"
+        )
+        directives = [
+            {
+                "directive_text": "Complete desilting of northern feeder canal within six weeks.",
+                "source_page": 1,
+                "source_quote": "The municipal commissioner must complete desilting of the northern feeder canal within six weeks",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            }
+        ]
+        t0 = time.perf_counter()
+        stats = ground_directives_against_pdf(directives, pages_text=pages, extraction_mode="text")
+        elapsed = time.perf_counter() - t0
+        assert stats.relocated == 1
+        assert directives[0]["grounding_status"] == "relocated"
+        assert directives[0]["source_page"] == 20
+        assert elapsed < 0.5
+
 
 def test_resolve_thinking_level_model_aware():
     # gemini-helium supports full MINIMAL..XHIGH
