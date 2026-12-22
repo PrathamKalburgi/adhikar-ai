@@ -264,7 +264,7 @@ def aggregate_eval_metrics(case_scores: list[dict[str, Any]]) -> dict[str, Any]:
     total_fp = sum(int(c.get("fp") or 0) for c in case_scores)
     total_fn = sum(int(c.get("fn") or 0) for c in case_scores)
 
-    micro_p, micro_r, micro_f1 = _safe_prf(total_tp, total_fp, total_fn)
+    micro_p, micro_r, micro_f1 = _safe_prf(total_tp, total_fp, total_fn) if count else (0.0, 0.0, 0.0)
     macro_p = (sum(float(c.get("precision") or 0.0) for c in case_scores) / count) if count else 0.0
     macro_r = (sum(float(c.get("recall") or 0.0) for c in case_scores) / count) if count else 0.0
     macro_f1 = (sum(float(c.get("f1") or 0.0) for c in case_scores) / count) if count else 0.0

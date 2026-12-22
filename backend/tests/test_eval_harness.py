@@ -550,3 +550,15 @@ def test_main_eval_fault_isolation_writes_report(tmp_path: Path, monkeypatch: py
     assert len(saved["results"]) == 2
     assert saved["results"][0]["error"] == "boom"
     assert saved["eval"]["summary"]["negative_case_false_positives"] == 0
+
+
+def test_aggregate_eval_metrics_empty_returns_zero_micro_and_macro():
+    bp = _load_benchmark_module()
+    agg = bp.aggregate_eval_metrics([])
+    assert agg["cases_evaluated"] == 0
+    assert agg["micro_precision"] == pytest.approx(0.0)
+    assert agg["micro_recall"] == pytest.approx(0.0)
+    assert agg["micro_f1"] == pytest.approx(0.0)
+    assert agg["macro_precision"] == pytest.approx(0.0)
+    assert agg["macro_recall"] == pytest.approx(0.0)
+    assert agg["macro_f1"] == pytest.approx(0.0)
