@@ -252,6 +252,8 @@ def is_permanent_error(exc: Exception) -> bool:
     status_code = _extract_status_code(exc)
     if status_code in (400, 401, 403):
         return True
+    if status_code in (404, 429, 500, 502, 503, 504):
+        return False
     msg = str(exc).lower()
     return bool(_PERMANENT_ERROR_RE.search(msg))
 
@@ -380,10 +382,10 @@ def inspect_pdf(
             raise PDFParseError("PDF contains zero pages.")
 
         truncated = total_pages > page_limit
-        if total_pages <= FULL_INSPECTION_PAGE_THRESHOLD:
+        if total_pages <= max(FULL_INSPECTION_PAGE_THRESHOLD, page_limit):
             selected_indices = list(range(total_pages))
         else:
-            head_count = max(0, page_limit - tail_keep)
+            head_count = min(total_pages, max(0, page_limit - tail_keep))
             tail_count = min(tail_keep, max(0, total_pages - head_count))
             head_indices = list(range(head_count))
             tail_indices = list(range(total_pages - tail_count, total_pages))
@@ -872,7 +874,21 @@ def _select_repair_pages(
     failed_directives: list[dict[str, Any]],
     *,
     is_empty_order: bool,
+    available_page_numbers: Optional[list[int]] = None,
 ) -> list[int]:
+    if available_page_numbers:
+        ordered = sorted(set(available_page_numbers))
+        if is_empty_order:
+            return ordered[-5:]
+        selected_avail: set[int] = set()
+        for directive in failed_directives:
+            sp = directive.get("source_page")
+            if isinstance(sp, int) and not isinstance(sp, bool):
+                for page_num in ordered:
+                    if sp - 2 <= page_num <= sp + 2:
+                        selected_avail.add(page_num)
+        return sorted(selected_avail) if selected_avail else ordered[-5:]
+
     total = len(pages_text)
     if total < 1:
         return []
@@ -907,14 +923,15 @@ def run_targeted_repair(
     response_schema = strip_json_schema_defaults(ExtractionResultSchema.model_json_schema())
 
     effective_pages_text = pages_text or (inspection.pages_text if inspection else [])
+    page_map: dict[int, PagePayload] = (
+        {p.page_number: p for p in inspection.pages} if inspection else {}
+    )
+    available_page_numbers = sorted(page_map.keys()) if page_map else None
     page_numbers = _select_repair_pages(
         effective_pages_text,
         failed_directives,
         is_empty_order=is_empty_order,
-    )
-
-    page_map: dict[int, PagePayload] = (
-        {p.page_number: p for p in inspection.pages} if inspection else {}
+        available_page_numbers=available_page_numbers,
     )
     selected_pages: list[PagePayload] = []
     for num in page_numbers:

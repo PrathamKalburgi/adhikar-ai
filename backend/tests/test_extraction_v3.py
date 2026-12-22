@@ -246,6 +246,14 @@ def test_inspect_pdf_over_250_pages_keeps_head_and_tail(tmp_path: Path):
     assert payload.pages[-1].page_number == 260
     assert "Marker page 260" in payload.pages[-1].text
 
+    # Regression: max_pages > total_pages > 250 must not raise IndexError
+    full_payload = es.inspect_pdf(str(pdf_path), max_pages=300)
+    assert full_payload.truncated is False
+    assert full_payload.page_count == 260
+    assert len(full_payload.pages) == 260
+    assert full_payload.pages[-1].page_number == 260
+    assert "Marker page 260" in full_payload.pages[-1].text
+
 
 def test_schema_hygiene_and_strip_json_schema_defaults():
     sample = {
@@ -347,6 +355,12 @@ def test_error_classification_and_fail_fast_behavior(monkeypatch: pytest.MonkeyP
     assert es.is_fallback_worthy_error(RuntimeError("HTTP 503 unavailable")) is True
     assert es.is_fallback_worthy_error(SimpleNamespace(code=429)) is True
     assert es.is_fallback_worthy_error(SimpleNamespace(code=403)) is False
+    # Regression: authoritative transient HTTP codes must not be overridden by message text
+    for transient_code in (404, 429, 500, 502, 503, 504):
+        err_msg = RuntimeError("upstream message mentions unauthorized, forbidden, permission denied")
+        setattr(err_msg, "status_code", transient_code)
+        assert es.is_permanent_error(err_msg) is False
+        assert es.is_fallback_worthy_error(err_msg) is True
 
     payload = _synthetic_payload(3)
 
@@ -579,6 +593,98 @@ def test_run_targeted_repair_sends_surrounding_or_final_pages(monkeypatch: pytes
         assert f"--- PAGE {p} ---" in prompt2
     for p in (1, 2, 3, 4, 5, 6, 7):
         assert f"--- PAGE {p} ---" not in prompt2
+
+    reset_settings_cache()
+
+
+def test_run_targeted_repair_truncated_260_pages_preserves_numbers_and_vision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-helium")
+    reset_settings_cache()
+
+    pdf_path = tmp_path / "repair_260.pdf"
+    doc = pymupdf.open()
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 400, 600), 0)
+    pix.set_rect(pix.irect, (190, 190, 190))
+    png_bytes = pix.tobytes("png")
+    for idx in range(260):
+        doc.new_page()
+        if idx == 259:
+            # Make page 260 image-only so needs_vision=True
+            doc[idx].insert_image(pymupdf.Rect(10, 10, 580, 820), stream=png_bytes)
+        else:
+            doc[idx].insert_text((50, 50), f"True page {idx + 1} record text. " + ("facts " * 20))
+    doc.save(str(pdf_path))
+    doc.close()
+
+    inspection = es.inspect_pdf(str(pdf_path), max_pages=120)
+    assert inspection.truncated is True
+    assert inspection.pages[-1].page_number == 260
+    assert inspection.pages[-1].needs_vision is True
+
+    repaired_json = es.ExtractionResultSchema(
+        directives=[
+            es.ExtractedDirectiveSchema(
+                directive_text="Final tail compliance directive.",
+                responsible_entities=["BBMP"],
+                responsible_entity=None,
+                directive_kind="operative",
+                deadline_raw="within 4 weeks",
+                appeal_flag=False,
+                ambiguity_flag=False,
+                source_page=260,
+                source_quote="True page 259 record text.",
+                confidence=es.FieldConfidenceSchema(
+                    directive_text=0.9,
+                    responsible_entity=0.9,
+                    deadline=0.9,
+                    overall=0.9,
+                ),
+            )
+        ]
+    ).model_dump_json()
+
+    # Case 1: source_page=260 selects true pages 258, 259, 260 and renders PNG for page 260
+    client_1 = _FakeClient([_fake_response(repaired_json, tokens_in=150, tokens_out=60)])
+    with patch.object(es, "_get_genai_client", return_value=client_1):
+        es.run_targeted_repair(
+            str(pdf_path),
+            inspection.pages_text,
+            [_sample_directive("Final tail compliance directive.", page=260)],
+            is_empty_order=False,
+            inspection=inspection,
+        )
+    contents_1 = client_1.calls[0]["contents"]
+    assert isinstance(contents_1, list)
+    joined_1 = " ".join(str(x) for x in contents_1 if isinstance(x, str))
+    for p in (258, 259, 260):
+        assert f"--- PAGE {p}" in joined_1
+    assert "--- PAGE 116 ---" not in joined_1
+    assert "--- PAGE 120 ---" not in joined_1
+    image_parts_1 = [p for p in contents_1 if isinstance(p, types.Part) and p.inline_data is not None]
+    assert len(image_parts_1) == 1
+    assert image_parts_1[0].inline_data.mime_type == "image/png"
+
+    # Case 2: is_empty_order=True selects last 5 inspected pages (256..260), preserving vision on 260
+    client_2 = _FakeClient([_fake_response(repaired_json, tokens_in=150, tokens_out=60)])
+    with patch.object(es, "_get_genai_client", return_value=client_2):
+        es.run_targeted_repair(
+            str(pdf_path),
+            inspection.pages_text,
+            [],
+            is_empty_order=True,
+            inspection=inspection,
+        )
+    contents_2 = client_2.calls[0]["contents"]
+    assert isinstance(contents_2, list)
+    joined_2 = " ".join(str(x) for x in contents_2 if isinstance(x, str))
+    for p in (256, 257, 258, 259, 260):
+        assert f"--- PAGE {p}" in joined_2
+    assert "--- PAGE 116 ---" not in joined_2
+    image_parts_2 = [p for p in contents_2 if isinstance(p, types.Part) and p.inline_data is not None]
+    assert len(image_parts_2) == 1
 
     reset_settings_cache()
 
