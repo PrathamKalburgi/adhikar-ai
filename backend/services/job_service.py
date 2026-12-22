@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import difflib
 import hashlib
 import logging
@@ -26,7 +27,7 @@ from services.extraction_service import (
     run_extraction,
     run_targeted_repair,
 )
-from services.grounding_service import ground_directives_against_pdf
+from services.grounding_service import GroundingStats, ground_directives_against_pdf
 from services.normalization_service import normalize_extraction
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,42 @@ def serialize_job(job: IngestionJob) -> dict[str, Any]:
         "updated_at": job.updated_at.isoformat() if job.updated_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
     }
+
+
+_GROUNDING_RANK = {
+    "verified": 2,
+    "relocated": 1,
+    "ungrounded": 0,
+}
+
+
+def _recompute_grounding_stats(directives: list[dict[str, Any]]) -> GroundingStats:
+    stats = GroundingStats()
+    for d in directives:
+        status = d.get("grounding_status")
+        if status == "verified":
+            stats.verified += 1
+        elif status == "relocated":
+            stats.relocated += 1
+        elif status == "ungrounded":
+            stats.ungrounded += 1
+        elif status == "skipped":
+            stats.skipped += 1
+    return stats
+
+
+def _fixed_metadata_gap(old_dir: dict[str, Any], new_dir: dict[str, Any]) -> bool:
+    if old_dir.get("responsible_entity") is None and new_dir.get("responsible_entity") is not None:
+        return True
+    old_dl_raw = old_dir.get("deadline_raw")
+    if (
+        isinstance(old_dl_raw, str)
+        and old_dl_raw.strip()
+        and old_dir.get("deadline_resolved") is None
+        and new_dir.get("deadline_resolved") is not None
+    ):
+        return True
+    return False
 
 
 def _directive_needs_repair(directive: dict[str, Any]) -> bool:
@@ -393,13 +430,13 @@ def execute_ingestion_job(
                 quotes_relocated=grounding.relocated,
                 quotes_ungrounded=grounding.ungrounded,
             )
-            prev_status_by_code = {
-                (d.get("directive_code") or f"DIR-{idx}"): d.get("grounding_status")
-                for idx, d in enumerate(directives, start=1)
+            original_snapshots = {
+                (d.get("directive_code") or f"DIR-{idx + 1}"): copy.deepcopy(d)
+                for idx, d in enumerate(directives)
             }
             orig_raw_by_code = {
-                (d.get("directive_code") or f"DIR-{idx}"): d.get("responsible_entity_raw")
-                for idx, d in enumerate(directives, start=1)
+                code: snap.get("responsible_entity_raw")
+                for code, snap in original_snapshots.items()
             }
             try:
                 repair_result = run_targeted_repair(
@@ -456,12 +493,39 @@ def execute_ingestion_job(
                 if is_empty_order:
                     repaired_directives = len(directives)
                 else:
-                    repaired_directives = sum(
-                        1
-                        for d in directives
-                        if prev_status_by_code.get(d.get("directive_code")) == "ungrounded"
-                        and d.get("grounding_status") in ("verified", "relocated")
-                    )
+                    rolled_back = False
+                    repaired_directives = 0
+                    for idx, d in enumerate(directives):
+                        code = d.get("directive_code")
+                        if not code or code not in replaced_codes:
+                            continue
+                        old_dir = original_snapshots.get(code)
+                        if old_dir is None:
+                            continue
+
+                        old_status = old_dir.get("grounding_status")
+                        new_status = d.get("grounding_status")
+                        old_rank = _GROUNDING_RANK.get(old_status, -1)
+                        new_rank = _GROUNDING_RANK.get(new_status, -1)
+
+                        metadata_fixed = _fixed_metadata_gap(old_dir, d)
+                        keep_replacement = (
+                            new_rank > old_rank
+                            or (new_rank == old_rank and metadata_fixed)
+                        )
+                        if keep_replacement:
+                            if (
+                                old_status == "ungrounded"
+                                and new_status in ("verified", "relocated")
+                            ) or metadata_fixed:
+                                repaired_directives += 1
+                        else:
+                            directives[idx] = old_dir
+                            rolled_back = True
+
+                    if rolled_back:
+                        normalized_data["directives"] = directives
+                        grounding = _recompute_grounding_stats(directives)
 
         # Post-grounding/repair cleanup: nullify any source_page still outside 1..page_count
         page_count = normalized_data.get("page_count") or inspection.page_count

@@ -946,3 +946,169 @@ def test_update_job_retries_transient_operational_error(client):
         _update_job("job-lock-retry", status="failed")
     assert always_fail_sleeps == [0.1, 0.25, 0.5]
     assert tc.get("/api/jobs/job-lock-retry").json()["status"] == "completed"
+
+
+def test_targeted_repair_rolls_back_verified_directive_regression(client):
+    tc, tmp_path, _ = client
+
+    # 1. Verified directive triggered only by unresolved deadline_raw ("on the next date of hearing");
+    #    repair returns an ungrounded quote -> must roll back to the original verified directive.
+    pdf_text = "ORDER: The BBMP shall clear stormwater drains on the next date of hearing."
+    pdf_path = tmp_path / "repair_rollback.pdf"
+    _make_sample_pdf(pdf_path, pdf_text)
+
+    initial_extract = _fake_extraction(
+        "WP-ROLLBACK-1",
+        "on the next date of hearing",
+        page_text=pdf_text,
+        source_quote="The BBMP shall clear stormwater drains on the next date of hearing",
+    )
+    regressing_repair = {
+        "repaired": [
+            {
+                "directive_code": "DIR-1",
+                "directive_text": "Clear stormwater drains immediately.",
+                "responsible_entities": ["BBMP"],
+                "responsible_entity": "BBMP",
+                "directive_kind": "operative",
+                "deadline_raw": "within 3 days",
+                "appeal_flag": False,
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+                "source_page": 1,
+                "source_quote": "completely hallucinated quote not present in order",
+                "confidence": {
+                    "directive_text": 0.9,
+                    "responsible_entity": 0.9,
+                    "deadline": 0.9,
+                    "overall": 0.9,
+                },
+            }
+        ],
+        "model_used": "gemini-3.6-flash",
+        "tokens_in": 120,
+        "tokens_out": 40,
+    }
+
+    with patch("services.job_service.run_extraction", return_value=initial_extract), patch(
+        "services.job_service.run_targeted_repair", return_value=regressing_repair
+    ) as repair_mock, patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+        res = tc.post(
+            "/api/cases/upload",
+            files={"file": ("repair_rollback.pdf", pdf_path.read_bytes(), "application/pdf")},
+        )
+    assert res.status_code == 202
+    assert repair_mock.call_count == 1
+    job = tc.get(f"/api/jobs/{res.json()['job_id']}").json()
+    assert job["status"] == "completed"
+    assert job["quotes_verified"] == 1
+    assert job["quotes_ungrounded"] == 0
+    assert job["repaired_directives"] == 0
+    assert job["warnings_count"] == 1
+
+    directive = tc.get(f"/api/review/{job['case_id']}").json()["directives"][0]
+    assert directive["grounding_status"] == "verified"
+    assert directive["source_quote"] == "The BBMP shall clear stormwater drains on the next date of hearing"
+    assert directive["deadline_raw"] == "on the next date of hearing"
+
+    # 2. Verified directive missing responsible_entity whose repair preserves verified status
+    #    and fills responsible_entity -> accepted and counted as repaired.
+    pdf_meta = tmp_path / "repair_meta_ok.pdf"
+    _make_sample_pdf(pdf_meta, pdf_text)
+    meta_extract = _fake_extraction(
+        "WP-META-OK",
+        "within 5 days",
+        page_text=pdf_text,
+        source_quote="The BBMP shall clear stormwater drains on the next date of hearing",
+    )
+    meta_extract["directives"][0]["responsible_entity"] = None
+    meta_extract["directives"][0]["responsible_entities"] = []
+    meta_repair = {
+        "repaired": [
+            {
+                "directive_code": "DIR-1",
+                "directive_text": "Complete compliance for WP-META-OK immediately.",
+                "responsible_entities": ["BBMP"],
+                "responsible_entity": "BBMP",
+                "directive_kind": "operative",
+                "deadline_raw": "within 5 days",
+                "appeal_flag": False,
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+                "source_page": 1,
+                "source_quote": "The BBMP shall clear stormwater drains on the next date of hearing",
+                "confidence": {
+                    "directive_text": 0.9,
+                    "responsible_entity": 0.9,
+                    "deadline": 0.9,
+                    "overall": 0.9,
+                },
+            }
+        ],
+        "model_used": "gemini-3.6-flash",
+        "tokens_in": 100,
+        "tokens_out": 30,
+    }
+    with patch("services.job_service.run_extraction", return_value=meta_extract), patch(
+        "services.job_service.run_targeted_repair", return_value=meta_repair
+    ) as meta_repair_mock, patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+        res_meta = tc.post(
+            "/api/cases/upload",
+            files={"file": ("repair_meta_ok.pdf", pdf_meta.read_bytes(), "application/pdf")},
+        )
+    assert res_meta.status_code == 202
+    assert meta_repair_mock.call_count == 1
+    meta_job = tc.get(f"/api/jobs/{res_meta.json()['job_id']}").json()
+    assert meta_job["status"] == "completed"
+    assert meta_job["quotes_verified"] == 1
+    assert meta_job["quotes_ungrounded"] == 0
+    assert meta_job["repaired_directives"] == 1
+    meta_dir = tc.get(f"/api/review/{meta_job['case_id']}").json()["directives"][0]
+    assert meta_dir["responsible_entity"] == "Bruhat Bengaluru Mahanagara Palike"
+
+
+def test_concurrent_extract_and_upload_dedup_queues_single_job(client):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from db.models_sql import IngestionJob
+
+    tc, _, uploads = client
+    mock_pdf = get_settings().mock_pdfs_dir / "case3.pdf"
+    pdf_bytes = mock_pdf.read_bytes()
+    barrier = threading.Barrier(2)
+
+    def _call_extract():
+        barrier.wait()
+        return tc.post("/api/extract/WA-890-2024")
+
+    def _call_upload():
+        barrier.wait()
+        return tc.post(
+            "/api/cases/upload",
+            files={"file": ("case3_race.pdf", pdf_bytes, "application/pdf")},
+        )
+
+    # Keep the queued job in-flight so both requests contend strictly on dedup check-then-insert
+    with patch("routes.ingestion_routes.execute_ingestion_job"):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_call_extract)
+            f2 = pool.submit(_call_upload)
+            r1, r2 = f1.result(), f2.result()
+
+    statuses = sorted([r1.status_code, r2.status_code])
+    assert statuses == [200, 202], [(r1.status_code, r1.text), (r2.status_code, r2.text)]
+    created = r1.json() if r1.status_code == 202 else r2.json()
+    deduped = r1.json() if r1.status_code == 200 else r2.json()
+    assert deduped["status"] == "already_queued"
+    assert deduped["job_id"] == created["job_id"]
+
+    db = database.SessionLocal()
+    try:
+        count = db.query(IngestionJob).filter(IngestionJob.pdf_sha256 == created["pdf_sha256"]).count()
+        assert count == 1
+    finally:
+        db.close()
+
+    # If the upload lost the race, its temp file must have been cleaned up
+    if r2.status_code == 200:
+        assert list(uploads.iterdir()) == []
