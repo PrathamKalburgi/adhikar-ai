@@ -30,12 +30,22 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-helium"
     # Fast high-throughput free-tier model for parallel action plan generation.
     gemini_plan_model: str = "gemini-3.5-flash-lite"
+    # Plan fallback chain (never escalate plan calls into Helium/Hydrogen).
+    gemini_plan_fallback_models: str = "gemini-3.6-flash"
     # Comma-separated fallback chain tried automatically on 429/404/503 errors.
     gemini_fallback_models: str = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite"
     # Use MEDIUM for extraction (avoid MINIMAL on Helium to keep factual grounding sharp).
     gemini_extraction_thinking_level: str = "medium"
     gemini_plan_thinking_level: str = "minimal"
     action_plan_max_workers: int = 4
+    plan_max_concurrency: int = 2
+    plan_min_interval_seconds: float = 0.5
+    chunk_page_size: int = 25
+    chunk_overlap_pages: int = 3
+    tail_pass_pages: int = 20
+    max_vision_pages: int = 12
+    llm_timeout_seconds: float = 120.0
+    plan_timeout_seconds: float = 60.0
 
     resend_api_key: Optional[str] = None
     sender_email: str = "onboarding@resend.dev"
@@ -77,6 +87,10 @@ class Settings(BaseSettings):
     @property
     def gemini_fallback_models_list(self) -> list[str]:
         return [m.strip() for m in self.gemini_fallback_models.split(",") if m.strip()]
+
+    @property
+    def gemini_plan_fallback_models_list(self) -> list[str]:
+        return [m.strip() for m in self.gemini_plan_fallback_models.split(",") if m.strip()]
 
     @property
     def max_upload_bytes(self) -> int:

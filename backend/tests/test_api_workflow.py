@@ -322,3 +322,90 @@ def test_extraction_model_fallback_chain():
     assert is_fallback_worthy_error(RuntimeError("RESOURCE_EXHAUSTED quota exceeded")) is True
     assert is_fallback_worthy_error(RuntimeError("404 model not found")) is True
     assert is_fallback_worthy_error(ValueError("bad json schema field")) is False
+
+
+def test_migration_0003_columns_and_sqlite_busy_timeout(tmp_path: Path):
+    from sqlalchemy import inspect, text
+
+    from core.config import Settings
+
+    # 1. Verify Settings defaults & list helper for pipeline v3
+    cfg = Settings(_env_file=None)
+    assert cfg.gemini_plan_fallback_models == "gemini-3.6-flash"
+    assert cfg.gemini_plan_fallback_models_list == ["gemini-3.6-flash"]
+    assert cfg.plan_max_concurrency == 2
+    assert cfg.plan_min_interval_seconds == 0.5
+    assert cfg.chunk_page_size == 25
+    assert cfg.chunk_overlap_pages == 3
+    assert cfg.tail_pass_pages == 20
+    assert cfg.max_vision_pages == 12
+    assert cfg.llm_timeout_seconds == 120.0
+    assert cfg.plan_timeout_seconds == 60.0
+
+    # 2. Verify full Alembic upgrade -> downgrade -> upgrade on temp SQLite DB
+    db_file = tmp_path / "test_mig_0003.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    alembic_cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    alembic_cfg.set_main_option("sqlalchemy.url", db_url)
+
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, "base")
+    command.upgrade(alembic_cfg, "head")
+
+    engine = database.create_db_engine(db_url)
+    try:
+        # Verify SQLite PRAGMAs including busy_timeout=15000
+        with engine.connect() as conn:
+            busy_timeout = conn.execute(text("PRAGMA busy_timeout")).scalar()
+            foreign_keys = conn.execute(text("PRAGMA foreign_keys")).scalar()
+            journal_mode = conn.execute(text("PRAGMA journal_mode")).scalar()
+        assert busy_timeout == 15000
+        assert foreign_keys == 1
+        assert str(journal_mode).lower() == "wal"
+
+        inspector = inspect(engine)
+        cases_cols = {c["name"]: c for c in inspector.get_columns("cases")}
+        assert "pdf_sha256" in cases_cols
+        assert "truncated" in cases_cols
+        assert cases_cols["truncated"]["nullable"] is False
+        cases_indexes = {idx["name"] for idx in inspector.get_indexes("cases")}
+        assert "ix_cases_pdf_sha256" in cases_indexes
+
+        directives_cols = {c["name"]: c for c in inspector.get_columns("directives")}
+        assert "responsible_entities" in directives_cols
+        assert "directive_kind" in directives_cols
+        assert "deadline_anchor" in directives_cols
+        directives_indexes = {idx["name"] for idx in inspector.get_indexes("directives")}
+        assert "ix_directives_directive_kind" in directives_indexes
+
+        action_plans_cols = {c["name"]: c for c in inspector.get_columns("action_plans")}
+        assert "model_used" in action_plans_cols
+        assert "tokens_in" in action_plans_cols
+        assert "tokens_out" in action_plans_cols
+        assert action_plans_cols["tokens_in"]["nullable"] is False
+        assert action_plans_cols["tokens_out"]["nullable"] is False
+
+        jobs_cols = {c["name"]: c for c in inspector.get_columns("ingestion_jobs")}
+        assert "pdf_sha256" in jobs_cols
+        assert "fallback_plans" in jobs_cols
+        assert "repaired_directives" in jobs_cols
+        assert "warnings_count" in jobs_cols
+        assert jobs_cols["fallback_plans"]["nullable"] is False
+        assert jobs_cols["repaired_directives"]["nullable"] is False
+        assert jobs_cols["warnings_count"]["nullable"] is False
+        jobs_indexes = {idx["name"] for idx in inspector.get_indexes("ingestion_jobs")}
+        assert "ix_ingestion_jobs_pdf_sha256" in jobs_indexes
+
+        # 3. Verify SQLAlchemy ORM models expose all new columns
+        from db.models_sql import ActionPlan, Case, Directive, IngestionJob
+
+        for attr in ("pdf_sha256", "truncated"):
+            assert hasattr(Case, attr)
+        for attr in ("responsible_entities", "directive_kind", "deadline_anchor"):
+            assert hasattr(Directive, attr)
+        for attr in ("model_used", "tokens_in", "tokens_out"):
+            assert hasattr(ActionPlan, attr)
+        for attr in ("pdf_sha256", "fallback_plans", "repaired_directives", "warnings_count"):
+            assert hasattr(IngestionJob, attr)
+    finally:
+        engine.dispose()
