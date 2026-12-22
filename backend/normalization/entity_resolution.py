@@ -147,7 +147,14 @@ _INSTITUTIONAL_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SEPARATOR_SPLIT_RE = re.compile(r"\s*(;|,|&|\band\b)\s*", re.IGNORECASE)
+_STATE_GOV_PREFIX_RE = re.compile(
+    r"^(?:state|government|govt\.?)\s+of\s+([A-Za-z][A-Za-z\s.&-]{1,40})$",
+    re.IGNORECASE,
+)
+_SEPARATOR_SPLIT_RE = re.compile(
+    r"\s*(;|,|(?<!\b[oc])/(?![oc]\b)|&|\band\b)\s*",
+    re.IGNORECASE,
+)
 _PLACEHOLDER_RE = re.compile(r"\x00([EP])(\d+)\x00")
 
 
@@ -245,11 +252,27 @@ def _strip_noise_preserving_markers(text: str, tokens: dict[str, tuple[str, str]
     return current
 
 
-def _resolve_segment(segment: str, tokens: dict[str, tuple[str, str]]) -> tuple[Optional[str], bool]:
-    """Resolve a single split segment using masked entity matches and jurisdiction rules."""
+def _extract_jurisdiction_prefix(prefix: str) -> Optional[str]:
+    """Return a clean jurisdiction qualifier from a prefix (including 'State of <Name>')."""
+    cleaned = _strip_leading_noise(prefix).strip(",:- ")
+    if not cleaned:
+        return None
+    m = _STATE_GOV_PREFIX_RE.match(cleaned)
+    if m:
+        place = m.group(1).strip(" .,-:")
+        if place and not _INSTITUTIONAL_KEYWORD_RE.search(place):
+            return place
+        return None
+    if not _INSTITUTIONAL_KEYWORD_RE.search(cleaned):
+        return cleaned
+    return None
+
+
+def _resolve_segment(segment: str, tokens: dict[str, tuple[str, str]]) -> list[tuple[str, bool]]:
+    """Resolve all distinct entities within a single split segment in source order."""
     cleaned_seg = _strip_noise_preserving_markers(segment, tokens)
     if not cleaned_seg:
-        return None, True
+        return []
 
     entity_markers = [
         m for m in _PLACEHOLDER_RE.finditer(cleaned_seg)
@@ -258,20 +281,29 @@ def _resolve_segment(segment: str, tokens: dict[str, tuple[str, str]]) -> tuple[
     if not entity_markers:
         restored = _restore_placeholders(cleaned_seg, tokens)
         restored = _strip_leading_noise(restored)
-        return (restored, True) if restored else (None, True)
+        return [(restored, True)] if restored else []
 
-    # Single entity marker in this segment
-    first_marker = entity_markers[0]
-    canonical = tokens[first_marker.group(0)][1]
-    prefix_raw = cleaned_seg[:first_marker.start()].strip()
-    prefix = _strip_leading_noise(_restore_placeholders(prefix_raw, tokens)).strip(",:- ")
+    results: list[tuple[str, bool]] = []
+    for idx, marker in enumerate(entity_markers):
+        canonical = tokens[marker.group(0)][1]
+        prev_end = entity_markers[idx - 1].end() if idx > 0 else 0
+        prefix_raw = cleaned_seg[prev_end:marker.start()].strip()
+        prefix_restored = _restore_placeholders(prefix_raw, tokens)
 
-    if prefix and canonical in _JURISDICTION_PRESERVING_CANONICALS and not _INSTITUTIONAL_KEYWORD_RE.search(prefix):
-        if canonical.startswith("Office of the "):
-            return f"{canonical}, {prefix}", False
-        return f"{prefix} {canonical}", False
+        jurisdiction = (
+            _extract_jurisdiction_prefix(prefix_restored)
+            if canonical in _JURISDICTION_PRESERVING_CANONICALS
+            else None
+        )
+        if jurisdiction:
+            if canonical.startswith("Office of the "):
+                results.append((f"{canonical}, {jurisdiction}", False))
+            else:
+                results.append((f"{jurisdiction} {canonical}", False))
+        else:
+            results.append((canonical, False))
 
-    return canonical, False
+    return results
 
 
 def resolve_entities(raw_entity: Optional[str]) -> tuple[list[str], bool]:
@@ -313,14 +345,15 @@ def resolve_entities(raw_entity: Optional[str]) -> tuple[list[str], bool]:
             idx += 1
             continue
 
-        resolved_name, is_amb = _resolve_segment(seg, tokens)
-        if not resolved_name:
+        seg_results = _resolve_segment(seg, tokens)
+        if not seg_results:
             idx += 1
             continue
 
         # Absorb trailing ', <Place>' qualifier attached to a matched entity
         if (
-            not is_amb
+            len(seg_results) == 1
+            and not seg_results[0][1]
             and idx < len(separators)
             and separators[idx] == ","
             and idx + 1 < len(segments)
@@ -328,15 +361,17 @@ def resolve_entities(raw_entity: Optional[str]) -> tuple[list[str], bool]:
             next_seg = _restore_placeholders(segments[idx + 1], tokens).strip()
             if _is_bare_place_qualifier(next_seg):
                 place = next_seg.strip(".,;: ")
+                resolved_name = seg_results[0][0]
                 if resolved_name in _JURISDICTION_PRESERVING_CANONICALS:
-                    resolved_name = f"{resolved_name}, {place}"
+                    seg_results = [(f"{resolved_name}, {place}", False)]
                 idx += 1
 
-        if is_amb:
-            any_ambiguous = True
-        if resolved_name not in seen:
-            seen.add(resolved_name)
-            resolved_list.append(resolved_name)
+        for resolved_name, is_amb in seg_results:
+            if is_amb:
+                any_ambiguous = True
+            if resolved_name not in seen:
+                seen.add(resolved_name)
+                resolved_list.append(resolved_name)
         idx += 1
 
     if not resolved_list:

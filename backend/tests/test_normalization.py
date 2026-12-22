@@ -60,6 +60,9 @@ class TestDateStandardizer:
         assert standardize_deadline("two weeks", reference_date=ref) == "2024-01-15"
         assert standardize_deadline("30 days", reference_date=ref) == "2024-01-31"
         assert standardize_deadline("six months", reference_date=ref) == "2024-07-01"
+        assert standardize_deadline("within one hundred days", reference_date=ref) == "2024-04-10"
+        assert standardize_deadline("within one hundred and twenty days", reference_date=ref) == "2024-04-30"
+        assert standardize_deadline("within two hundred and forty-five days", reference_date=ref) == "2024-09-02"
 
     def test_relative_duration_parsed_before_embedded_order_date(self):
         res1 = resolve_deadline("within 6 weeks from the date of order dated 01.02.2020")
@@ -206,6 +209,22 @@ class TestEntityResolution:
         )
         assert resolve_entities("The Office of the BBMP") == (
             ["Bruhat Bengaluru Mahanagara Palike"],
+            False,
+        )
+        assert resolve_entities("CPCB / MoEFCC") == (
+            ["Central Pollution Control Board", "Ministry of Environment, Forest and Climate Change"],
+            False,
+        )
+        assert resolve_entities("CPCB MoEFCC") == (
+            ["Central Pollution Control Board", "Ministry of Environment, Forest and Climate Change"],
+            False,
+        )
+        assert resolve_entities("State of Maharashtra Pollution Control Board") == (
+            ["Maharashtra Pollution Control Board"],
+            False,
+        )
+        assert resolve_entities("State of Karnataka Police") == (
+            ["Karnataka State Police Department"],
             False,
         )
         assert resolve_entities("") == ([], True)

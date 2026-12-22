@@ -70,7 +70,10 @@ _TENS_ALT = "|".join(_TENS_WORDS.keys())
 _UNIT_ALT = "|".join(_UNIT_WORDS.keys())
 _SINGLE_ALT = "|".join(sorted(_SINGLE_WORDS.keys(), key=len, reverse=True))
 _COMPOUND_WORD_PATTERN = rf"(?:{_TENS_ALT})(?:[-\s]+(?:{_UNIT_ALT}))?"
-_NUM_PATTERN = rf"(\d+|{_COMPOUND_WORD_PATTERN}|{_SINGLE_ALT})"
+_HUNDRED_WORD_PATTERN = (
+    rf"(?:(?:{_SINGLE_ALT})\s+)?hundred(?:\s+(?:and\s+)?(?:{_COMPOUND_WORD_PATTERN}|{_SINGLE_ALT}))?"
+)
+_NUM_PATTERN = rf"(\d+|{_HUNDRED_WORD_PATTERN}|{_COMPOUND_WORD_PATTERN}|{_SINGLE_ALT})"
 
 _ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _DMY_NUMERIC_RE = re.compile(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b")
@@ -135,6 +138,20 @@ def _to_int(value: str) -> Optional[int]:
         return _SINGLE_WORDS[token]
     if token in _TENS_WORDS:
         return _TENS_WORDS[token]
+    m_hundred = re.fullmatch(
+        r"(?:(?P<mult>[a-z]+)\s+)?hundred(?:\s+(?:and\s+)?(?P<rem>.+))?",
+        token,
+    )
+    if m_hundred:
+        mult_str = m_hundred.group("mult")
+        mult = _SINGLE_WORDS.get(mult_str) if mult_str else 1
+        if mult is None or mult <= 0:
+            return None
+        rem_str = m_hundred.group("rem")
+        rem = _to_int(rem_str) if rem_str else 0
+        if rem is None or rem >= 100:
+            return None
+        return mult * 100 + rem
     parts = re.split(r"[-\s]+", token)
     if len(parts) == 2 and parts[0] in _TENS_WORDS and parts[1] in _UNIT_WORDS:
         return _TENS_WORDS[parts[0]] + _UNIT_WORDS[parts[1]]
