@@ -69,7 +69,9 @@ class Settings(BaseSettings):
         if not url:
             return f"sqlite:///{(BACKEND_DIR / 'adhikarai.db').as_posix()}"
         if url.startswith("postgres://"):
-            return "postgresql://" + url[len("postgres://") :]
+            return "postgresql+psycopg2://" + url[len("postgres://") :]
+        if url.startswith("postgresql://"):
+            return "postgresql+psycopg2://" + url[len("postgresql://") :]
         if url.startswith("sqlite:///./"):
             rel = url[len("sqlite:///./") :]
             return f"sqlite:///{(BACKEND_DIR / rel).as_posix()}"

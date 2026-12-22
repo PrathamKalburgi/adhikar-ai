@@ -7,7 +7,7 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from core.config import get_settings
 from db.database import check_db_connection, init_db
@@ -34,7 +34,7 @@ async def lifespan(_app: FastAPI):
                 "Recovered %d orphaned ingestion job(s) left queued/running on restart.",
                 recovered,
             )
-    except OperationalError as exc:
+    except (OperationalError, ProgrammingError) as exc:
         logger.warning("Skipping orphaned job recovery (database schema not ready): %s", exc)
     yield
 
