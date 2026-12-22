@@ -1,0 +1,36 @@
+{
+  "version": "1.0",
+  "notes": "Verified baseline gold labels for case4.pdf (negative order) and case1.pdf (single conditional registry directive). case2.pdf and case3.pdf are awaiting manual gold labeling — do not fabricate gold labels.",
+  "cases": [
+    {
+      "pdf": "case4.pdf",
+      "case_number": "W.P. No. 14690/2017",
+      "court": "High Court of Karnataka at Bengaluru",
+      "date_of_order": "2017-05-31",
+      "negative_case": true,
+      "expected_directives": [],
+      "notes": "Verified baseline negative case (order caption: WRIT PETITION No.14690/2017 (LB-BMP)); zero actionable compliance directives."
+    },
+    {
+      "pdf": "case1.pdf",
+      "case_number": "COM.A.P.No.139/2024",
+      "court": "Court of LXXXIII Addl. City Civil & Sessions Judge, Commercial Court, Bengaluru (CCH-84)",
+      "date_of_order": "2025-01-20",
+      "negative_case": false,
+      "expected_directives": [
+        {
+          "directive_text": "Issue a soft copy of the judgment to both sides by email, if email addresses are furnished.",
+          "deadline": null,
+          "entity_keywords": [
+            "court office",
+            "office",
+            "commercial court"
+          ],
+          "required_polarity": [],
+          "source_page": 20
+        }
+      ],
+      "notes": "Verified baseline case with one conditional registry directive on page 20."
+    }
+  ]
+}

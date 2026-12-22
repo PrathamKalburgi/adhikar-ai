@@ -28,6 +28,7 @@ import type {
   HealthStatus,
   IngestionJob,
   JobStage,
+  JobStatus,
   MockCaseItem,
 } from "@/lib/types";
 import { formatShortDate, getCaseStatusConfig } from "@/lib/ui-config";
@@ -40,10 +41,15 @@ const PIPELINE_STEPS: { key: JobStage; label: string }[] = [
   { key: "extracting", label: "Extracting" },
   { key: "normalizing", label: "Normalizing" },
   { key: "verifying_quotes", label: "Checking quotes" },
+  { key: "repairing", label: "Repairing" },
   { key: "planning", label: "Action plans" },
   { key: "saving", label: "Saving" },
   { key: "completed", label: "Ready" },
 ];
+
+function isJobComplete(status: JobStatus): boolean {
+  return status === "completed" || status === "completed_with_warnings";
+}
 
 function stageIndex(stage: JobStage): number {
   const idx = PIPELINE_STEPS.findIndex((s) => s.key === stage);
@@ -101,7 +107,7 @@ export default function Home() {
 
   useEffect(() => {
     if (!activeJob) return;
-    if (activeJob.status === "completed" || activeJob.status === "failed") {
+    if (isJobComplete(activeJob.status) || activeJob.status === "failed") {
       stopPolling();
       setUploading(false);
       setProcessingId(null);
@@ -113,7 +119,7 @@ export default function Home() {
       try {
         const updated = await getJob(activeJob.id);
         setActiveJob(updated);
-        if (updated.status === "completed") {
+        if (isJobComplete(updated.status)) {
           stopPolling();
           setUploading(false);
           setProcessingId(null);
@@ -149,6 +155,11 @@ export default function Home() {
         router.push(`/review/${result.case_id}`);
         return;
       }
+      if (result.status === "already_queued" && result.job_id) {
+        setActiveJob(await getJob(result.job_id));
+        setProcessingId(null);
+        return;
+      }
       if (result.job_id) {
         setActiveJob(await getJob(result.job_id));
       } else if (result.case_id) {
@@ -174,6 +185,15 @@ export default function Home() {
     setError(null);
     try {
       const result = await uploadCasePdf(file);
+      if (result.status === "already_exists" && result.case_id) {
+        router.push(`/review/${result.case_id}`);
+        return;
+      }
+      if (result.status === "already_queued" && result.job_id) {
+        setActiveJob(await getJob(result.job_id));
+        setUploading(false);
+        return;
+      }
       if (result.job_id) {
         setActiveJob(await getJob(result.job_id));
       } else if (result.case_id) {
@@ -268,6 +288,8 @@ export default function Home() {
               <div className="flex items-start gap-3 min-w-0">
                 {activeJob.status === "completed" ? (
                   <CheckCircle2 size={18} className="text-verdict-green flex-shrink-0 mt-0.5" />
+                ) : activeJob.status === "completed_with_warnings" ? (
+                  <AlertTriangle size={18} className="text-amber-glow flex-shrink-0 mt-0.5" />
                 ) : activeJob.status === "failed" ? (
                   <XCircle size={18} className="text-verdict-red flex-shrink-0 mt-0.5" />
                 ) : (
@@ -293,12 +315,12 @@ export default function Home() {
                 <span className="text-[14px] font-medium tabular-nums text-ink-primary">
                   {activeJob.progress_pct}%
                 </span>
-                {activeJob.status === "completed" && activeJob.case_id && (
+                {isJobComplete(activeJob.status) && activeJob.case_id && (
                   <Link href={`/review/${activeJob.case_id}`} className="ts-button ts-button-verify">
                     Open review
                   </Link>
                 )}
-                {(activeJob.status === "completed" || activeJob.status === "failed") && (
+                {(isJobComplete(activeJob.status) || activeJob.status === "failed") && (
                   <button
                     type="button"
                     onClick={() => setActiveJob(null)}
@@ -329,11 +351,12 @@ export default function Home() {
               <ol className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[12px]">
                 {PIPELINE_STEPS.map((step, idx) => {
                   const currentIdx = stageIndex(activeJob.stage);
+                  const complete = isJobComplete(activeJob.status);
                   const done =
-                    activeJob.status === "completed" ||
+                    complete ||
                     (activeJob.status !== "failed" && idx < currentIdx);
                   const active =
-                    activeJob.status !== "completed" &&
+                    !complete &&
                     activeJob.status !== "failed" &&
                     idx === currentIdx;
                   return (
@@ -366,7 +389,7 @@ export default function Home() {
               </ol>
             </div>
 
-            {activeJob.status === "completed" && (
+            {isJobComplete(activeJob.status) && (
               <div className="flex flex-wrap items-center gap-x-6 gap-y-1 pt-3 border-t border-bg-border text-[13px] text-ink-secondary tabular-nums">
                 <span>
                   <strong className="text-ink-primary font-medium">{activeJob.directives_found}</strong>{" "}
@@ -387,6 +410,33 @@ export default function Home() {
                     <strong className="text-verdict-red font-medium">{activeJob.quotes_ungrounded}</strong>{" "}
                     ungrounded
                   </span>
+                )}
+                {(activeJob.repaired_directives ?? 0) > 0 && (
+                  <span>
+                    <strong className="text-verdict-blue font-medium">
+                      {activeJob.repaired_directives}
+                    </strong>{" "}
+                    repaired
+                  </span>
+                )}
+                {(activeJob.fallback_plans ?? 0) > 0 && (
+                  <span>
+                    <strong className="text-amber-glow font-medium">
+                      {activeJob.fallback_plans}
+                    </strong>{" "}
+                    fallback plans
+                  </span>
+                )}
+                {(activeJob.warnings_count ?? 0) > 0 && (
+                  <span>
+                    <strong className="text-amber-glow font-medium">
+                      {activeJob.warnings_count}
+                    </strong>{" "}
+                    warnings
+                  </span>
+                )}
+                {activeJob.truncated && (
+                  <span className="text-amber-glow">Truncated PDF</span>
                 )}
                 <span className="text-ink-muted">
                   {activeJob.tokens_in.toLocaleString()} in / {activeJob.tokens_out.toLocaleString()} out tokens

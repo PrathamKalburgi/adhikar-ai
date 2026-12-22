@@ -294,6 +294,21 @@ export default function ReviewPortal() {
     return null;
   };
 
+  const deadlineAnchorNote = (anchor: string | null | undefined): string | null => {
+    switch (anchor) {
+      case "receipt_of_copy":
+        return "Runs from receipt of certified copy";
+      case "next_hearing":
+        return "Anchored to next court hearing";
+      case "event_triggered":
+        return "Event-triggered deadline";
+      case "urgent_unspecified":
+        return "Urgent deadline — no fixed date stated";
+      default:
+        return null;
+    }
+  };
+
   return (
     <div className="h-screen flex flex-col bg-bg-primary overflow-hidden">
       {/* Calm workspace header */}
@@ -384,6 +399,17 @@ export default function ReviewPortal() {
                 No actionable compliance directives were returned for this document. Check the
                 original judgment on the left.
               </p>
+              {caseData.truncated && (
+                <div className="border-l-2 border-amber-glow pl-4 py-1 text-left text-[13px] max-w-sm space-y-0.5 mt-2">
+                  <div className="font-medium text-amber-glow">
+                    Document truncated during extraction
+                  </div>
+                  <p className="text-ink-secondary">
+                    Only part of this PDF fit within the extraction budget. Check the remaining
+                    pages on the left for additional directives.
+                  </p>
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -521,6 +547,19 @@ export default function ReviewPortal() {
                     </div>
                   )}
 
+                  {/* Truncated PDF warning */}
+                  {caseData.truncated && (
+                    <div className="border-l-2 border-amber-glow pl-4 py-1 text-[13px] space-y-0.5">
+                      <div className="font-medium text-amber-glow">
+                        Document truncated during extraction
+                      </div>
+                      <p className="text-ink-secondary">
+                        Only part of this PDF fit within the extraction budget. Check the remaining
+                        pages on the left for additional directives.
+                      </p>
+                    </div>
+                  )}
+
                   {/* Ambiguity / verification warning */}
                   {activeDirective.ambiguity_flag && (
                     <div className="border-l-2 border-verdict-red pl-4 py-1 text-[13px] space-y-0.5">
@@ -555,6 +594,14 @@ export default function ReviewPortal() {
                               aria-label="Responsible department"
                               className="field-control w-full h-9 px-3 py-0"
                             />
+                          ) : !activeState.edited &&
+                            activeDirective.responsible_entities &&
+                            activeDirective.responsible_entities.length > 1 ? (
+                            <ul className="text-ink-primary font-medium space-y-0.5">
+                              {activeDirective.responsible_entities.map((entity, idx) => (
+                                <li key={`${entity}-${idx}`}>{entity}</li>
+                              ))}
+                            </ul>
                           ) : (
                             <div className="text-ink-primary font-medium">
                               {activeState.responsible_entity || "Unassigned"}
@@ -630,6 +677,7 @@ export default function ReviewPortal() {
                             (() => {
                               const days = calculateDaysLeft(activeState.deadline || null);
                               const dCfg = getDaysLeftConfig(days, activeState.appeal_flag);
+                              const anchorNote = deadlineAnchorNote(activeDirective.deadline_anchor);
                               return (
                                 <div className="tabular-nums space-y-0.5">
                                   <div className="font-mono text-ink-primary">
@@ -638,6 +686,9 @@ export default function ReviewPortal() {
                                   <div className="text-[12px]" style={{ color: dCfg.color }}>
                                     {dCfg.label}
                                   </div>
+                                  {anchorNote && (
+                                    <div className="text-[12px] text-ink-muted">{anchorNote}</div>
+                                  )}
                                 </div>
                               );
                             })()
@@ -738,9 +789,11 @@ export default function ReviewPortal() {
                           {activeDirective.action_plan.timeline_days !== null
                             ? `${activeDirective.action_plan.timeline_days} day timeline · `
                             : ""}
-                          {activeDirective.action_plan.generation_source === "llm"
-                            ? `Generated in ${activeDirective.action_plan.generation_time_seconds}s`
-                            : "Template fallback"}
+                          {activeDirective.action_plan.generation_source === "frozen_rule"
+                            ? "Frozen rule"
+                            : activeDirective.action_plan.generation_source === "llm"
+                              ? `${activeDirective.action_plan.model_used ? `${activeDirective.action_plan.model_used} · ` : ""}Generated in ${activeDirective.action_plan.generation_time_seconds}s`
+                              : "Template fallback"}
                         </span>
                       </div>
 

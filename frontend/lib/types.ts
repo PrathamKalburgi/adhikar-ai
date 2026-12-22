@@ -69,7 +69,12 @@ export interface CasesResponse {
 
 export type GroundingStatus = "verified" | "relocated" | "ungrounded" | "skipped" | null;
 
-export type JobStatus = "queued" | "running" | "completed" | "failed";
+export type JobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "completed_with_warnings"
+  | "failed";
 
 export type JobStage =
   | "queued"
@@ -77,6 +82,7 @@ export type JobStage =
   | "extracting"
   | "normalizing"
   | "verifying_quotes"
+  | "repairing"
   | "planning"
   | "saving"
   | "completed"
@@ -87,6 +93,7 @@ export interface IngestionJob {
   source: string;
   source_ref: string | null;
   pdf_filename: string | null;
+  pdf_sha256?: string | null;
   case_id: number | null;
   status: JobStatus;
   stage: JobStage;
@@ -99,6 +106,9 @@ export interface IngestionJob {
   quotes_verified: number;
   quotes_relocated: number;
   quotes_ungrounded: number;
+  fallback_plans?: number;
+  repaired_directives?: number;
+  warnings_count?: number;
   truncated: boolean;
   tokens_in: number;
   tokens_out: number;
@@ -118,7 +128,7 @@ export interface IngestionResponse {
   job_id?: string;
   case_id?: number;
   case_number?: string;
-  status: "queued" | "completed" | "already_exists";
+  status: "queued" | "completed" | "already_exists" | "already_queued";
   stage?: JobStage;
   progress_pct?: number;
   model_used?: string | null;
@@ -136,6 +146,9 @@ export interface BackendActionPlan {
   appeal_consideration: string | null;
   compliance_steps: string[];
   generation_source: string;
+  model_used?: string | null;
+  tokens_in?: number;
+  tokens_out?: number;
   generation_time_seconds: number;
 }
 
@@ -156,8 +169,11 @@ export interface BackendDirective {
   directive_text: string;
   responsible_entity: string | null;
   responsible_entity_raw: string | null;
+  responsible_entities?: string[] | null;
+  directive_kind?: string | null;
   deadline: string | null;
   deadline_raw: string | null;
+  deadline_anchor?: string | null;
   appeal_flag: boolean;
   ambiguity_flag: boolean;
   ambiguity_reason: string | null;
@@ -180,6 +196,7 @@ export interface BackendCaseData {
   pdf_filename: string | null;
   pdf_url: string | null;
   page_count: number | null;
+  truncated?: boolean;
   source: string;
   status: string;
   total: number;
