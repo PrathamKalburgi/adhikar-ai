@@ -215,7 +215,7 @@ def test_async_multi_case_hitl_gate_grounding_urgency_and_alerts(client):
     assert job1["status"] == "completed"
     case1_id = job1["case_id"]
 
-    # Case 2 has an ungrounded quote -> job records it & review flags ambiguity
+    # Case 2 has an ungrounded quote -> triggers repair once, stays ungrounded, finishes with warnings
     with patch(
         "services.job_service.run_extraction",
         return_value=_fake_extraction(
@@ -225,15 +225,23 @@ def test_async_multi_case_hitl_gate_grounding_urgency_and_alerts(client):
             page_text=text2,
             source_quote="invented non-existent quote from hallucination",
         ),
-    ), patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+    ), patch(
+        "services.job_service.run_targeted_repair",
+        return_value={"repaired": [], "model_used": "gemini-3.5-flash-lite", "tokens_in": 200, "tokens_out": 50},
+    ) as repair_mock, patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
         res2 = tc.post(
             "/api/cases/upload",
             files={"file": ("order_b.pdf", pdf2.read_bytes(), "application/pdf")},
         )
     assert res2.status_code == 202
+    assert repair_mock.call_count == 1
     job2 = tc.get(f"/api/jobs/{res2.json()['job_id']}").json()
-    assert job2["status"] == "completed"
+    assert job2["status"] == "completed_with_warnings"
     assert job2["quotes_ungrounded"] == 1
+    assert job2["repaired_directives"] == 0
+    assert job2["warnings_count"] >= 1
+    assert job2["tokens_in"] == 1550
+    assert job2["tokens_out"] == 380
     case2_id = job2["case_id"]
 
     # Both cases coexist
@@ -409,3 +417,532 @@ def test_migration_0003_columns_and_sqlite_busy_timeout(tmp_path: Path):
             assert hasattr(IngestionJob, attr)
     finally:
         engine.dispose()
+
+
+def test_recover_orphaned_jobs_marks_stale_jobs_failed(client):
+    tc, _, _ = client
+    from db.models_sql import IngestionJob
+    from services.job_service import recover_orphaned_jobs
+
+    db = database.SessionLocal()
+    try:
+        db.add_all(
+            [
+                IngestionJob(
+                    id="job-orphan-queued",
+                    source="upload",
+                    pdf_path="uploads/q.pdf",
+                    pdf_filename="q.pdf",
+                    status="queued",
+                    stage="queued",
+                    progress_pct=5,
+                ),
+                IngestionJob(
+                    id="job-orphan-running",
+                    source="mock_api",
+                    pdf_path="mock_pdfs/case1.pdf",
+                    pdf_filename="case1.pdf",
+                    status="running",
+                    stage="extracting",
+                    progress_pct=42,
+                ),
+                IngestionJob(
+                    id="job-already-done",
+                    source="upload",
+                    pdf_path="uploads/done.pdf",
+                    pdf_filename="done.pdf",
+                    status="completed",
+                    stage="completed",
+                    progress_pct=100,
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    count = recover_orphaned_jobs()
+    assert count == 2
+
+    q_job = tc.get("/api/jobs/job-orphan-queued").json()
+    r_job = tc.get("/api/jobs/job-orphan-running").json()
+    d_job = tc.get("/api/jobs/job-already-done").json()
+    for orphan in (q_job, r_job):
+        assert orphan["status"] == "failed"
+        assert orphan["stage"] == "failed"
+        assert orphan["error_message"] == "Interrupted by server restart"
+        assert orphan["message"] == "Interrupted by server restart"
+        assert orphan["completed_at"] is not None
+    assert d_job["status"] == "completed"
+
+    # Also verify app lifespan invokes startup orphan recovery automatically
+    db = database.SessionLocal()
+    try:
+        db.add(
+            IngestionJob(
+                id="job-lifespan-running",
+                source="upload",
+                pdf_path="uploads/life.pdf",
+                pdf_filename="life.pdf",
+                status="running",
+                stage="planning",
+                progress_pct=84,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    with TestClient(create_app()) as tc2:
+        life_job = tc2.get("/api/jobs/job-lifespan-running").json()
+    assert life_job["status"] == "failed"
+    assert life_job["error_message"] == "Interrupted by server restart"
+
+
+def test_upload_dedup_by_sha256_and_in_flight_job(client):
+    tc, tmp_path, uploads = client
+    from db.models_sql import IngestionJob
+    from services.job_service import compute_file_sha256
+
+    text_a = "WP-DEDUP-A: BBMP shall complete road repair immediately."
+    pdf_a = tmp_path / "dedup_a.pdf"
+    _make_sample_pdf(pdf_a, text_a)
+    sha_a = compute_file_sha256(pdf_a)
+    assert len(sha_a) == 64
+
+    with patch(
+        "services.job_service.run_extraction",
+        return_value=_fake_extraction(
+            "WP-DEDUP-A",
+            "within 5 days",
+            page_text=text_a,
+            source_quote="BBMP shall complete road repair immediately",
+        ),
+    ), patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+        first = tc.post(
+            "/api/cases/upload",
+            files={"file": ("first_name.pdf", pdf_a.read_bytes(), "application/pdf")},
+        )
+    assert first.status_code == 202
+    first_job = tc.get(f"/api/jobs/{first.json()['job_id']}").json()
+    assert first_job["status"] == "completed"
+    assert first_job["pdf_sha256"] == sha_a
+    first_case_id = first_job["case_id"]
+
+    # Re-upload identical bytes under a different filename -> 200 already_exists, no temp leak
+    dup = tc.post(
+        "/api/cases/upload",
+        files={"file": ("renamed_copy.pdf", pdf_a.read_bytes(), "application/pdf")},
+    )
+    assert dup.status_code == 200
+    dup_body = dup.json()
+    assert dup_body["status"] == "already_exists"
+    assert dup_body["case_id"] == first_case_id
+    assert dup_body["case_number"] == "WP-DEDUP-A"
+    assert len(list(uploads.iterdir())) == 1
+
+    # force=True bypasses dedup
+    with patch(
+        "services.job_service.run_extraction",
+        return_value=_fake_extraction(
+            "WP-DEDUP-A",
+            "within 5 days",
+            page_text=text_a,
+            source_quote="BBMP shall complete road repair immediately",
+        ),
+    ), patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+        forced = tc.post(
+            "/api/cases/upload?force=true",
+            files={"file": ("forced_copy.pdf", pdf_a.read_bytes(), "application/pdf")},
+        )
+    assert forced.status_code == 202
+    assert len(list(uploads.iterdir())) == 2
+
+    # In-flight job dedup on upload by SHA-256
+    text_b = "WP-DEDUP-B: BWSSB shall restore water pipeline."
+    pdf_b = tmp_path / "dedup_b.pdf"
+    _make_sample_pdf(pdf_b, text_b)
+    sha_b = compute_file_sha256(pdf_b)
+
+    db = database.SessionLocal()
+    try:
+        db.add(
+            IngestionJob(
+                id="inflight-upload-b",
+                source="upload",
+                pdf_path="uploads/pending_b.pdf",
+                pdf_filename="pending_b.pdf",
+                pdf_sha256=sha_b,
+                status="running",
+                stage="extracting",
+                progress_pct=42,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    queued_dup = tc.post(
+        "/api/cases/upload",
+        files={"file": ("other_b.pdf", pdf_b.read_bytes(), "application/pdf")},
+    )
+    assert queued_dup.status_code == 200
+    queued_body = queued_dup.json()
+    assert queued_body["status"] == "already_queued"
+    assert queued_body["job_id"] == "inflight-upload-b"
+    assert queued_body["stage"] == "extracting"
+    assert queued_body["progress_pct"] == 42
+    assert len(list(uploads.iterdir())) == 2
+
+    # Mock CIS extract dedup against in-flight job by source_ref
+    db = database.SessionLocal()
+    try:
+        db.add(
+            IngestionJob(
+                id="inflight-mock-1",
+                source="mock_api",
+                source_ref="WP-1234-2024",
+                pdf_path="mock_pdfs/case1.pdf",
+                pdf_filename="case1.pdf",
+                status="queued",
+                stage="queued",
+                progress_pct=5,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    mock_dup = tc.post("/api/extract/WP-1234-2024")
+    assert mock_dup.status_code == 200
+    assert mock_dup.json()["status"] == "already_queued"
+    assert mock_dup.json()["job_id"] == "inflight-mock-1"
+
+    # Mock CIS extract dedup by sha256 matching an already-imported Case
+    from db.models_sql import Case
+
+    mock_pdf_path = get_settings().mock_pdfs_dir / "case2.pdf"
+    mock_sha = compute_file_sha256(mock_pdf_path)
+    db = database.SessionLocal()
+    try:
+        db.add(
+            Case(
+                case_number="DIFFERENT-NUMBER-2026",
+                pdf_sha256=mock_sha,
+                source="upload",
+                status="pending_review",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    mock_sha_dup = tc.post("/api/extract/PIL-56-2023")
+    assert mock_sha_dup.status_code == 200
+    assert mock_sha_dup.json()["status"] == "already_exists"
+    assert mock_sha_dup.json()["case_number"] == "DIFFERENT-NUMBER-2026"
+
+
+def test_targeted_repair_recovers_ungrounded_quote_and_records_count(client):
+    tc, tmp_path, uploads = client
+    from services.extraction_service import ExtractionError
+
+    # 1. Ungrounded quote + out-of-range source_page=99 recovered by targeted repair
+    pdf_text = "ORDER: The BBMP shall clear stormwater drains within 7 days from today."
+    pdf_path = tmp_path / "repair_ok.pdf"
+    _make_sample_pdf(pdf_path, pdf_text)
+
+    bad_extract = _fake_extraction(
+        "WP-REPAIR-1",
+        "within 7 days",
+        page_text=pdf_text,
+        source_quote="completely fabricated quote text here",
+        claimed_page=99,
+    )
+    repaired_payload = {
+        "repaired": [
+            {
+                "directive_code": "DIR-1",
+                "directive_text": "Complete compliance for WP-REPAIR-1 immediately.",
+                "responsible_entities": ["BBMP"],
+                "responsible_entity": "BBMP",
+                "directive_kind": "operative",
+                "deadline_raw": "within 7 days",
+                "appeal_flag": False,
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+                "source_page": 1,
+                "source_quote": "The BBMP shall clear stormwater drains within 7 days",
+                "confidence": {
+                    "directive_text": 0.95,
+                    "responsible_entity": 0.94,
+                    "deadline": 0.90,
+                    "overall": 0.93,
+                },
+            }
+        ],
+        "model_used": "gemini-3.6-flash",
+        "tokens_in": 400,
+        "tokens_out": 120,
+    }
+
+    with patch("services.job_service.run_extraction", return_value=bad_extract), patch(
+        "services.job_service.run_targeted_repair", return_value=repaired_payload
+    ) as repair_mock, patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+        r = tc.post(
+            "/api/cases/upload",
+            files={"file": ("repair_ok.pdf", pdf_path.read_bytes(), "application/pdf")},
+        )
+    assert r.status_code == 202
+    assert repair_mock.call_count == 1
+    job = tc.get(f"/api/jobs/{r.json()['job_id']}").json()
+    assert job["status"] == "completed"
+    assert job["repaired_directives"] == 1
+    assert job["quotes_verified"] == 1
+    assert job["quotes_ungrounded"] == 0
+    assert job["tokens_in"] == 1200 + 400 + 150
+    assert job["tokens_out"] == 240 + 120 + 90
+    case_review = tc.get(f"/api/review/{job['case_id']}").json()
+    assert case_review["directives"][0]["source_page"] == 1
+    assert case_review["directives"][0]["grounding_status"] == "verified"
+
+    # 2. Still-out-of-range source_page after failed repair is nullified (keeping ambiguity_flag=True)
+    pdf_oor = tmp_path / "oor.pdf"
+    _make_sample_pdf(pdf_oor, "ORDER: BBMP shall file a status report.")
+    with patch(
+        "services.job_service.run_extraction",
+        return_value=_fake_extraction(
+            "WP-OOR-1",
+            "within 7 days",
+            page_text="ORDER: BBMP shall file a status report.",
+            source_quote="missing quote never in pdf",
+            claimed_page=99,
+        ),
+    ), patch(
+        "services.job_service.run_targeted_repair",
+        return_value={"repaired": [], "model_used": "gemini-3.5-flash-lite", "tokens_in": 10, "tokens_out": 5},
+    ), patch(
+        "services.action_plan_service.generate_action_plan",
+        return_value={**_fallback_plan(), "generation_source": "fallback"},
+    ):
+        r_oor = tc.post(
+            "/api/cases/upload",
+            files={"file": ("oor.pdf", pdf_oor.read_bytes(), "application/pdf")},
+        )
+    assert r_oor.status_code == 202
+    oor_job = tc.get(f"/api/jobs/{r_oor.json()['job_id']}").json()
+    assert oor_job["status"] == "completed_with_warnings"
+    assert oor_job["fallback_plans"] == 1
+    assert oor_job["warnings_count"] >= 2
+    oor_dir = tc.get(f"/api/review/{oor_job['case_id']}").json()["directives"][0]
+    assert oor_dir["source_page"] is None
+    assert oor_dir["ambiguity_flag"] is True
+    assert oor_dir["ambiguity_reason"]
+
+    # 3. Empty order (non-dismissal) triggers repair with is_empty_order=True
+    empty_text = "ORDER: The Commissioner BBMP shall inspect all lakes in Bengaluru."
+    pdf_empty = tmp_path / "empty_non_dismissal.pdf"
+    _make_sample_pdf(pdf_empty, empty_text)
+    empty_extract = {**_fake_extraction("WP-EMPTY-1", "within 5 days", page_text=empty_text), "directives": []}
+    with patch("services.job_service.run_extraction", return_value=empty_extract), patch(
+        "services.job_service.run_targeted_repair",
+        return_value={
+            "repaired": [
+                {
+                    "directive_text": "Inspect all lakes in Bengaluru.",
+                    "responsible_entities": ["BBMP"],
+                    "responsible_entity": "BBMP",
+                    "directive_kind": "operative",
+                    "deadline_raw": "within 5 days",
+                    "appeal_flag": False,
+                    "ambiguity_flag": False,
+                    "ambiguity_reason": None,
+                    "source_page": 1,
+                    "source_quote": "Commissioner BBMP shall inspect all lakes in Bengaluru",
+                    "confidence": {
+                        "directive_text": 0.9,
+                        "responsible_entity": 0.9,
+                        "deadline": 0.85,
+                        "overall": 0.88,
+                    },
+                }
+            ],
+            "model_used": "gemini-3.5-flash-lite",
+            "tokens_in": 200,
+            "tokens_out": 80,
+        },
+    ) as empty_repair_mock, patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+        r_emp = tc.post(
+            "/api/cases/upload",
+            files={"file": ("empty_non_dismissal.pdf", pdf_empty.read_bytes(), "application/pdf")},
+        )
+    assert r_emp.status_code == 202
+    assert empty_repair_mock.call_args.kwargs["is_empty_order"] is True
+    emp_job = tc.get(f"/api/jobs/{r_emp.json()['job_id']}").json()
+    assert emp_job["repaired_directives"] == 1
+    assert emp_job["directives_found"] == 1
+
+    # 4. Pure dismissal order with directives=[] skips repair
+    dismiss_text = "The writ petition is hereby dismissed as withdrawn."
+    pdf_dismiss = tmp_path / "dismissed.pdf"
+    _make_sample_pdf(pdf_dismiss, dismiss_text)
+    dismiss_extract = {**_fake_extraction("WP-DISMISS-1", "", page_text=dismiss_text), "directives": []}
+    with patch("services.job_service.run_extraction", return_value=dismiss_extract), patch(
+        "services.job_service.run_targeted_repair"
+    ) as dismiss_repair_mock:
+        r_dis = tc.post(
+            "/api/cases/upload",
+            files={"file": ("dismissed.pdf", pdf_dismiss.read_bytes(), "application/pdf")},
+        )
+    assert r_dis.status_code == 202
+    assert dismiss_repair_mock.call_count == 0
+    dis_job = tc.get(f"/api/jobs/{r_dis.json()['job_id']}").json()
+    assert dis_job["status"] == "completed"
+    assert dis_job["directives_found"] == 0
+
+    # 5. Failure captures exc.tokens_in/out/model_used and clears pdf_path after temp unlink
+    pdf_fail = tmp_path / "fail_case.pdf"
+    _make_sample_pdf(pdf_fail, "ORDER: Sample failure test.")
+    uploads_before = set(uploads.iterdir())
+    err = ExtractionError("quota blown", tokens_in=55, tokens_out=12)
+    err.model_used = "gemini-3.6-flash"
+    with patch("services.job_service.run_extraction", side_effect=err):
+        r_fail = tc.post(
+            "/api/cases/upload",
+            files={"file": ("fail_case.pdf", pdf_fail.read_bytes(), "application/pdf")},
+        )
+    assert r_fail.status_code == 202
+    fail_id = r_fail.json()["job_id"]
+    fail_job = tc.get(f"/api/jobs/{fail_id}").json()
+    assert fail_job["status"] == "failed"
+    assert fail_job["model_used"] == "gemini-3.6-flash"
+    assert fail_job["tokens_in"] == 55
+    assert fail_job["tokens_out"] == 12
+    assert set(uploads.iterdir()) == uploads_before
+    db = database.SessionLocal()
+    try:
+        orm_job = db.query(database.Base.metadata.tables["ingestion_jobs"]).filter_by(id=fail_id).first()
+        assert orm_job is not None
+        assert orm_job.pdf_path == ""
+    finally:
+        db.close()
+
+
+def test_review_api_exposes_v3_additive_fields(client):
+    tc, tmp_path, _ = client
+    pdf_text = "INTERIM ORDER: BBMP and BWSSB shall restore drainage within 4 weeks."
+    pdf_path = tmp_path / "v3_fields.pdf"
+    _make_sample_pdf(pdf_path, pdf_text)
+
+    extraction = _fake_extraction(
+        "WP-V3-2026",
+        "within 4 weeks",
+        page_text=pdf_text,
+        source_quote="BBMP and BWSSB shall restore drainage within 4 weeks",
+    )
+    extraction["truncated"] = True
+    extraction["directives"][0]["responsible_entities"] = ["BBMP", "BWSSB"]
+    extraction["directives"][0]["directive_kind"] = "interim"
+
+    plan = {
+        **_fallback_plan(),
+        "model_used": "gemini-3.6-flash",
+        "tokens_in": 111,
+        "tokens_out": 77,
+    }
+    with patch("services.job_service.run_extraction", return_value=extraction), patch(
+        "services.action_plan_service.generate_action_plan", return_value=plan
+    ):
+        res = tc.post(
+            "/api/cases/upload",
+            files={"file": ("v3_fields.pdf", pdf_path.read_bytes(), "application/pdf")},
+        )
+    assert res.status_code == 202
+    job = tc.get(f"/api/jobs/{res.json()['job_id']}").json()
+    assert job["status"] == "completed_with_warnings"
+    assert job["truncated"] is True
+    assert len(job["pdf_sha256"]) == 64
+    assert job["fallback_plans"] == 0
+    assert job["repaired_directives"] == 0
+    assert "warnings_count" in job
+
+    review = tc.get(f"/api/review/{job['case_id']}").json()
+    assert review["truncated"] is True
+    directive = review["directives"][0]
+    assert directive["directive_kind"] == "interim"
+    assert "Bruhat Bengaluru Mahanagara Palike" in directive["responsible_entities"]
+    assert directive["deadline_anchor"] is not None
+    ap = directive["action_plan"]
+    assert ap["model_used"] == "gemini-3.6-flash"
+    assert ap["tokens_in"] == 111
+    assert ap["tokens_out"] == 77
+
+
+def test_update_job_retries_transient_operational_error(client):
+    from sqlalchemy.exc import OperationalError
+    from db.models_sql import IngestionJob
+    from services.job_service import _update_job
+
+    tc, _, _ = client
+    db = database.SessionLocal()
+    try:
+        db.add(
+            IngestionJob(
+                id="job-lock-retry",
+                source="upload",
+                pdf_path="uploads/lock.pdf",
+                pdf_filename="lock.pdf",
+                status="queued",
+                stage="queued",
+                progress_pct=5,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    real_session_local = database.SessionLocal
+    calls = {"count": 0}
+
+    class _FlakySession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def query(self, *args, **kwargs):
+            return self._inner.query(*args, **kwargs)
+
+        def commit(self):
+            calls["count"] += 1
+            if calls["count"] <= 2:
+                raise OperationalError("UPDATE", {}, Exception("database is locked"))
+            return self._inner.commit()
+
+        def rollback(self):
+            return self._inner.rollback()
+
+        def close(self):
+            return self._inner.close()
+
+    sleeps: list[float] = []
+    with patch("services.job_service.SessionLocal", side_effect=lambda: _FlakySession(real_session_local())), patch(
+        "services.job_service.time.sleep", side_effect=sleeps.append
+    ):
+        _update_job("job-lock-retry", status="completed", stage="completed", progress_pct=100)
+
+    assert calls["count"] == 3
+    assert sleeps == [0.1, 0.25]
+    updated = tc.get("/api/jobs/job-lock-retry").json()
+    assert updated["status"] == "completed"
+    assert updated["stage"] == "completed"
+    assert updated["progress_pct"] == 100
+
+    # Exhausting all 3 retries logs cleanly without raising
+    always_fail_sleeps: list[float] = []
+    with patch(
+        "services.job_service.SessionLocal",
+        side_effect=lambda: _FlakySession(real_session_local()),
+    ), patch("services.job_service.time.sleep", side_effect=always_fail_sleeps.append):
+        calls["count"] = -10  # fail every call
+        _update_job("job-lock-retry", status="failed")
+    assert always_fail_sleeps == [0.1, 0.25, 0.5]
+    assert tc.get("/api/jobs/job-lock-retry").json()["status"] == "completed"

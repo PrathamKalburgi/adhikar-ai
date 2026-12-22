@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import uuid
@@ -17,13 +18,20 @@ from fastapi import (
     status,
 )
 from fastapi.responses import JSONResponse
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from core.config import BACKEND_DIR, get_settings
 from db.database import get_db
 from db.models_sql import Case, IngestionJob
 from services.extraction_service import PDFParseError, inspect_pdf_pages
-from services.job_service import create_ingestion_job, execute_ingestion_job, serialize_job
+from services.job_service import (
+    compute_file_sha256,
+    create_ingestion_job,
+    execute_ingestion_job,
+    serialize_job,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["ingestion"])
@@ -134,6 +142,14 @@ def list_mock_cases(db: Session = Depends(get_db)):
     return {"total": len(cases), "cases": cases}
 
 
+def _safe_unlink(path: Path) -> None:
+    if path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            logger.warning("Failed to remove temporary upload %s", path)
+
+
 @router.post("/api/extract/{case_id}", status_code=status.HTTP_202_ACCEPTED)
 def trigger_mock_extraction(
     case_id: str,
@@ -146,8 +162,14 @@ def trigger_mock_extraction(
     if not target_case:
         raise HTTPException(status_code=404, detail=f"Mock CIS case '{case_id}' not found.")
 
+    pdf_sha256 = compute_file_sha256(Path(target_case["absolute_path"]))
+
     if not force:
-        existing = db.query(Case).filter(Case.case_number == case_id).first()
+        existing = (
+            db.query(Case)
+            .filter(or_(Case.case_number == case_id, Case.pdf_sha256 == pdf_sha256))
+            .first()
+        )
         if existing:
             return JSONResponse(
                 status_code=status.HTTP_200_OK,
@@ -157,6 +179,31 @@ def trigger_mock_extraction(
                     "case_number": existing.case_number,
                     "status": "already_exists",
                     "directives_count": len(existing.directives or []),
+                    "pdf_sha256": pdf_sha256,
+                },
+            )
+
+        existing_job = (
+            db.query(IngestionJob)
+            .filter(
+                IngestionJob.status.in_(("queued", "running")),
+                or_(
+                    IngestionJob.source_ref == case_id,
+                    IngestionJob.pdf_sha256 == pdf_sha256,
+                ),
+            )
+            .first()
+        )
+        if existing_job:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "message": f"Extraction for {case_id} is already in progress.",
+                    "job_id": existing_job.id,
+                    "status": "already_queued",
+                    "stage": existing_job.stage,
+                    "progress_pct": existing_job.progress_pct,
+                    "pdf_sha256": existing_job.pdf_sha256 or pdf_sha256,
                 },
             )
 
@@ -173,6 +220,7 @@ def trigger_mock_extraction(
         source_ref=target_case["id"],
         pdf_path=target_case["pdf_path"],
         pdf_filename=target_case["filename"],
+        pdf_sha256=pdf_sha256,
     )
 
     background_tasks.add_task(
@@ -182,6 +230,7 @@ def trigger_mock_extraction(
         relative_pdf_path=target_case["pdf_path"],
         source="mock_api",
         pdf_filename=target_case["filename"],
+        pdf_sha256=pdf_sha256,
         fallback_case_number=target_case["id"],
         fallback_court=target_case["court"],
         fallback_date_of_order=target_case["date"],
@@ -195,6 +244,7 @@ def trigger_mock_extraction(
         "stage": job.stage,
         "progress_pct": job.progress_pct,
         "model_used": job.model_used,
+        "pdf_sha256": pdf_sha256,
     }
 
 
@@ -202,6 +252,7 @@ def trigger_mock_extraction(
 async def upload_and_process_pdf(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    force: bool = Query(False, description="Process upload even if an identical PDF exists or is queued"),
     db: Session = Depends(get_db),
 ):
     """Validate and persist an uploaded PDF, then queue async AI extraction."""
@@ -219,6 +270,7 @@ async def upload_and_process_pdf(
 
     total_bytes = 0
     header_checked = False
+    hasher = hashlib.sha256()
     try:
         with dest_path.open("wb") as out:
             while True:
@@ -238,16 +290,57 @@ async def upload_and_process_pdf(
                         status_code=413,
                         detail=f"PDF exceeds maximum upload size of {settings.max_upload_mb} MB.",
                     )
+                hasher.update(chunk)
                 out.write(chunk)
 
         if total_bytes == 0:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-        # Validate PDF opens cleanly before queueing background job
+        pdf_sha256 = hasher.hexdigest()
+
+        # Validate PDF opens cleanly off the event loop before queueing background job
         try:
-            page_count = inspect_pdf_pages(str(dest_path))
+            page_count = await run_in_threadpool(inspect_pdf_pages, str(dest_path))
         except PDFParseError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not force:
+            existing = db.query(Case).filter(Case.pdf_sha256 == pdf_sha256).first()
+            if existing:
+                _safe_unlink(dest_path)
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={
+                        "message": f"Identical PDF is already imported as {existing.case_number}.",
+                        "case_id": existing.id,
+                        "case_number": existing.case_number,
+                        "status": "already_exists",
+                        "directives_count": len(existing.directives or []),
+                        "pdf_sha256": pdf_sha256,
+                    },
+                )
+
+            existing_job = (
+                db.query(IngestionJob)
+                .filter(
+                    IngestionJob.status.in_(("queued", "running")),
+                    IngestionJob.pdf_sha256 == pdf_sha256,
+                )
+                .first()
+            )
+            if existing_job:
+                _safe_unlink(dest_path)
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={
+                        "message": "Extraction for an identical PDF is already in progress.",
+                        "job_id": existing_job.id,
+                        "status": "already_queued",
+                        "stage": existing_job.stage,
+                        "progress_pct": existing_job.progress_pct,
+                        "pdf_sha256": existing_job.pdf_sha256 or pdf_sha256,
+                    },
+                )
 
         if not settings.gemini_api_key:
             raise HTTPException(
@@ -262,6 +355,7 @@ async def upload_and_process_pdf(
             source_ref=original_name,
             pdf_path=rel_path,
             pdf_filename=original_name,
+            pdf_sha256=pdf_sha256,
         )
 
         fallback_number = Path(original_name).stem.upper()[:100]
@@ -272,6 +366,7 @@ async def upload_and_process_pdf(
             relative_pdf_path=rel_path,
             source="upload",
             pdf_filename=original_name,
+            pdf_sha256=pdf_sha256,
             fallback_case_number=fallback_number,
             cleanup_on_failure=True,
         )
@@ -280,6 +375,7 @@ async def upload_and_process_pdf(
             "message": "PDF uploaded and extraction queued.",
             "job_id": job.id,
             "pdf_filename": original_name,
+            "pdf_sha256": pdf_sha256,
             "page_count": page_count,
             "status": "queued",
             "stage": job.stage,
@@ -287,11 +383,7 @@ async def upload_and_process_pdf(
             "model_used": job.model_used,
         }
     except Exception:
-        if dest_path.exists():
-            try:
-                dest_path.unlink()
-            except OSError:
-                logger.warning("Failed to remove temporary upload %s", dest_path)
+        _safe_unlink(dest_path)
         raise
     finally:
         await file.close()

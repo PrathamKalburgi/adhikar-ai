@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import OperationalError
 
 from core.config import get_settings
 from db.database import check_db_connection, init_db
@@ -14,6 +16,9 @@ from routes.cases_routes import router as cases_router
 from routes.dashboard_routes import router as dashboard_router
 from routes.ingestion_routes import router as ingestion_router
 from routes.review_routes import router as review_router
+from services.job_service import recover_orphaned_jobs
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -22,6 +27,15 @@ async def lifespan(_app: FastAPI):
     settings.ensure_directories()
     if settings.auto_create_tables:
         init_db()
+    try:
+        recovered = recover_orphaned_jobs()
+        if recovered:
+            logger.warning(
+                "Recovered %d orphaned ingestion job(s) left queued/running on restart.",
+                recovered,
+            )
+    except OperationalError as exc:
+        logger.warning("Skipping orphaned job recovery (database schema not ready): %s", exc)
     yield
 
 
