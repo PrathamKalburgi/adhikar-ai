@@ -2,9 +2,15 @@ from __future__ import annotations
 
 from datetime import date
 
-from normalization.date_standardizer import parse_iso_date, standardize_deadline
-from normalization.entity_resolution import resolve_entity
+from normalization.date_standardizer import (
+    DeadlineResolution,
+    parse_iso_date,
+    resolve_deadline,
+    standardize_deadline,
+)
+from normalization.entity_resolution import resolve_entities, resolve_entity
 from normalization.validator import validate_and_flag, validate_directive
+from services.normalization_service import normalize_extraction
 
 
 class TestDateStandardizer:
@@ -37,6 +43,88 @@ class TestDateStandardizer:
         assert standardize_deadline("") is None
         assert standardize_deadline(None) is None
 
+    def test_indian_legal_phrasings_and_compound_words(self):
+        ref = date(2024, 1, 1)
+        assert standardize_deadline("within a period of eight weeks", reference_date=ref) == "2024-02-26"
+        assert standardize_deadline("a period of 6 weeks", reference_date=ref) == "2024-02-12"
+        assert standardize_deadline("not later than 6 weeks", reference_date=ref) == "2024-02-12"
+        assert standardize_deadline("no later than 4 weeks", reference_date=ref) == "2024-01-29"
+        assert standardize_deadline("within 4 (four) weeks", reference_date=ref) == "2024-01-29"
+        assert standardize_deadline("within three (3) months", reference_date=ref) == "2024-04-01"
+        assert standardize_deadline("4 weeks' time", reference_date=ref) == "2024-01-29"
+        assert standardize_deadline("two months' time", reference_date=ref) == "2024-03-01"
+        assert standardize_deadline("4 weeks time", reference_date=ref) == "2024-01-29"
+        assert standardize_deadline("within twenty-one days", reference_date=ref) == "2024-01-22"
+        assert standardize_deadline("forty five days", reference_date=ref) == "2024-02-15"
+        assert standardize_deadline("thirty-two weeks", reference_date=ref) == "2024-08-12"
+        assert standardize_deadline("two weeks", reference_date=ref) == "2024-01-15"
+        assert standardize_deadline("30 days", reference_date=ref) == "2024-01-31"
+        assert standardize_deadline("six months", reference_date=ref) == "2024-07-01"
+
+    def test_relative_duration_parsed_before_embedded_order_date(self):
+        res1 = resolve_deadline("within 6 weeks from the date of order dated 01.02.2020")
+        assert isinstance(res1, DeadlineResolution)
+        assert res1.resolved_date == "2020-03-14"
+        assert res1.anchor_type == "order_date"
+        assert res1.is_ambiguous is False
+
+        res2 = resolve_deadline("within one month (order passed on 12.01.2023)")
+        assert res2.resolved_date == "2023-02-12"
+        assert res2.anchor_type == "order_date"
+        assert res2.is_ambiguous is False
+
+    def test_date_ranges_return_end_date(self):
+        res1 = resolve_deadline("10.05.2024 to 30.06.2024")
+        assert res1.resolved_date == "2024-06-30"
+        assert res1.anchor_type == "explicit_date"
+        assert res1.is_ambiguous is False
+
+        res2 = resolve_deadline("between 10.05.2024 and 30.06.2024")
+        assert res2.resolved_date == "2024-06-30"
+        assert res2.anchor_type == "explicit_date"
+
+    def test_receipt_of_copy_next_hearing_event_and_unparsed_anchors(self):
+        ref = date(2024, 1, 1)
+        res_copy = resolve_deadline("8 weeks from receipt of certified copy", reference_date=ref)
+        assert res_copy.resolved_date == "2024-02-26"
+        assert res_copy.anchor_type == "receipt_of_copy"
+        assert res_copy.is_ambiguous is True
+        assert res_copy.note and "receipt" in res_copy.note.lower()
+
+        res_copy_no_ref = resolve_deadline("8 weeks from receipt of certified copy", reference_date=None)
+        assert res_copy_no_ref.resolved_date is None
+        assert res_copy_no_ref.anchor_type == "receipt_of_copy"
+        assert res_copy_no_ref.is_ambiguous is True
+
+        res_hearing = resolve_deadline("prior to the next listing")
+        assert res_hearing.resolved_date is None
+        assert res_hearing.anchor_type == "next_hearing"
+        assert res_hearing.is_ambiguous is True
+
+        assert resolve_deadline("before the next date of hearing").anchor_type == "next_hearing"
+        assert resolve_deadline("next date of hearing").anchor_type == "next_hearing"
+
+        res_event = resolve_deadline("as expeditiously as possible")
+        assert res_event.resolved_date is None
+        assert res_event.anchor_type == "event_triggered"
+        assert res_event.is_ambiguous is True
+        assert resolve_deadline("at the earliest").anchor_type == "event_triggered"
+
+        res_urgent = resolve_deadline("forthwith", reference_date=date(2025, 5, 1))
+        assert res_urgent.resolved_date == "2025-05-08"
+        assert res_urgent.anchor_type == "urgent_unspecified"
+        assert res_urgent.is_ambiguous is True
+
+        res_unparsed = resolve_deadline("after final cabinet approval")
+        assert res_unparsed.resolved_date is None
+        assert res_unparsed.anchor_type == "unparsed"
+        assert res_unparsed.is_ambiguous is True
+
+        res_none = resolve_deadline(None)
+        assert res_none.resolved_date is None
+        assert res_none.anchor_type == "none"
+        assert res_none.is_ambiguous is False
+
 
 class TestEntityResolution:
     def test_word_boundaries_prevent_false_positives(self):
@@ -67,6 +155,60 @@ class TestEntityResolution:
         assert resolve_entity("Respondent No. 2 BBMP") == ("Bruhat Bengaluru Mahanagara Palike", False)
         assert resolve_entity("Bruhat Bengaluru Mahanagara Palike") == ("Bruhat Bengaluru Mahanagara Palike", False)
         assert resolve_entity(None) == (None, True)
+
+    def test_multi_entity_protects_canonical_names_and_preserves_unknowns(self):
+        entities, amb = resolve_entities("Ministry of Environment, Forest and Climate Change and CPCB")
+        assert entities == [
+            "Ministry of Environment, Forest and Climate Change",
+            "Central Pollution Control Board",
+        ]
+        assert amb is False
+
+        entities_hw, amb_hw = resolve_entities("Department of Health & Family Welfare; BWSSB")
+        assert entities_hw == [
+            "Department of Health & Family Welfare",
+            "Bangalore Water Supply & Sewerage Board",
+        ]
+        assert amb_hw is False
+
+        entities_prot, amb_prot = resolve_entities("Health & Family Welfare; Roads and Buildings; PWD")
+        assert entities_prot == [
+            "Health & Family Welfare",
+            "Roads and Buildings",
+            "Public Works Department",
+        ]
+        assert amb_prot is True
+
+        entities_mix, amb_mix = resolve_entities("State of Maharashtra, PWD and BMC")
+        assert entities_mix == [
+            "State of Maharashtra",
+            "Public Works Department",
+            "Brihanmumbai Municipal Corporation",
+        ]
+        assert amb_mix is True
+        assert resolve_entity("State of Maharashtra, PWD and BMC") == (
+            "State of Maharashtra, Public Works Department, Brihanmumbai Municipal Corporation",
+            True,
+        )
+
+    def test_jurisdiction_qualifiers_and_repeated_leading_noise(self):
+        assert resolve_entities("District Collector, Vellore") == (
+            ["Office of the District Collector, Vellore"],
+            False,
+        )
+        assert resolve_entities("Tamil Nadu Pollution Control Board") == (
+            ["Tamil Nadu Pollution Control Board"],
+            False,
+        )
+        assert resolve_entities("Learned Counsel for Respondent No. 2, BBMP") == (
+            ["Bruhat Bengaluru Mahanagara Palike"],
+            False,
+        )
+        assert resolve_entities("The Office of the BBMP") == (
+            ["Bruhat Bengaluru Mahanagara Palike"],
+            False,
+        )
+        assert resolve_entities("") == ([], True)
 
 
 class TestValidator:
@@ -108,3 +250,69 @@ class TestValidator:
         assert flagged["ambiguity_flag"] is True
         assert "1-5" in flagged["ambiguity_reason"]
         assert "2024-02-31" in flagged["ambiguity_reason"]
+
+    def test_completeness_flags_missing_page_and_short_quote(self):
+        d = {
+            "directive_text": "File compliance affidavit.",
+            "confidence": {"overall": 0.9},
+            "source_page": None,
+            "source_quote": "Too short",
+            "ambiguity_flag": False,
+            "ambiguity_reason": None,
+        }
+        flagged = validate_and_flag(d, page_count=5, require_quote=True)
+        assert flagged["ambiguity_flag"] is True
+        assert "missing" in flagged["ambiguity_reason"].lower()
+        assert "quote" in flagged["ambiguity_reason"].lower()
+
+
+class TestNormalizationService:
+    def test_preserves_out_of_range_page_and_flags_completeness_and_duplicates(self):
+        raw = {
+            "case_id": "WP-777-2026",
+            "court": "Madras High Court",
+            "date_of_order": "01.02.2024",
+            "page_count": 5,
+            "directives": [
+                {
+                    "directive_text": "Submit status report on desilting.",
+                    "responsible_entities": ["MoEFCC", "CPCB"],
+                    "directive_kind": "interim",
+                    "deadline_raw": "after monsoon",
+                    "source_page": 99,
+                    "source_quote": "short",
+                    "confidence": {"overall": 0.9},
+                },
+                {
+                    "directive_text": "Submit status report on desilting.",
+                    "responsible_entity": "BBMP",
+                    "deadline_raw": "within 4 weeks",
+                    "source_page": 2,
+                    "source_quote": "BBMP shall submit status report on desilting within four weeks.",
+                    "confidence": {"overall": 0.92},
+                },
+            ],
+        }
+        normalized = normalize_extraction(raw)
+        d0, d1 = normalized["directives"]
+
+        assert d0["source_page"] == 99
+        assert d0["ambiguity_flag"] is True
+        assert d0["deadline_resolved"] is None
+        assert d0["deadline_anchor"] == "unparsed"
+        assert d0["directive_kind"] == "interim"
+        assert d0["responsible_entities"] == [
+            "Ministry of Environment, Forest and Climate Change",
+            "Central Pollution Control Board",
+        ]
+        assert d0["responsible_entity"] == (
+            "Ministry of Environment, Forest and Climate Change, Central Pollution Control Board"
+        )
+        assert "1-5" in d0["ambiguity_reason"]
+        assert "quote" in d0["ambiguity_reason"].lower()
+
+        assert d1["directive_kind"] == "operative"
+        assert d1["deadline_resolved"] == "2024-02-29"
+        assert d1["deadline_anchor"] == "order_date"
+        assert d1["ambiguity_flag"] is True
+        assert "duplicate" in d1["ambiguity_reason"].lower()

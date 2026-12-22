@@ -1,14 +1,27 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Optional
 
 from dateutil.relativedelta import relativedelta
 
-_WORD_TO_INT: dict[str, int] = {
+
+@dataclass(frozen=True)
+class DeadlineResolution:
+    """Structured result of resolving a raw court deadline expression."""
+
+    resolved_date: Optional[str]
+    anchor_type: str
+    is_ambiguous: bool
+    note: Optional[str] = None
+
+
+_SINGLE_WORDS: dict[str, int] = {
     "a": 1,
     "an": 1,
+    "zero": 0,
     "one": 1,
     "two": 2,
     "three": 3,
@@ -28,15 +41,36 @@ _WORD_TO_INT: dict[str, int] = {
     "seventeen": 17,
     "eighteen": 18,
     "nineteen": 19,
+}
+
+_TENS_WORDS: dict[str, int] = {
     "twenty": 20,
     "thirty": 30,
     "forty": 40,
-    "forty-five": 45,
+    "fifty": 50,
     "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
     "ninety": 90,
 }
 
-_NUM_PATTERN = r"(\d+|" + "|".join(sorted(_WORD_TO_INT.keys(), key=len, reverse=True)) + r")"
+_UNIT_WORDS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+}
+
+_TENS_ALT = "|".join(_TENS_WORDS.keys())
+_UNIT_ALT = "|".join(_UNIT_WORDS.keys())
+_SINGLE_ALT = "|".join(sorted(_SINGLE_WORDS.keys(), key=len, reverse=True))
+_COMPOUND_WORD_PATTERN = rf"(?:{_TENS_ALT})(?:[-\s]+(?:{_UNIT_ALT}))?"
+_NUM_PATTERN = rf"(\d+|{_COMPOUND_WORD_PATTERN}|{_SINGLE_ALT})"
 
 _ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _DMY_NUMERIC_RE = re.compile(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b")
@@ -66,33 +100,44 @@ _MDY_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FORTNIGHT_RE = re.compile(r"\b(?:within|in)\s+(?:a|one)\s+fortnight\b|\bfortnight\s+from\b", re.IGNORECASE)
-_YEARS_RE = re.compile(
-    rf"(?:\b(?:within|in|next)\s+{_NUM_PATTERN}\s+years?\b|\b{_NUM_PATTERN}\s+years?\s+from\b)",
+_PAREN_NUM_WORD_RE = re.compile(r"\b(\d+)\s*\(\s*[a-zA-Z][a-zA-Z\s-]*\s*\)")
+_PAREN_WORD_NUM_RE = re.compile(r"\b([a-zA-Z][a-zA-Z\s-]*?)\s*\(\s*(\d+)\s*\)")
+
+_FORTNIGHT_NUM_RE = re.compile(rf"\b{_NUM_PATTERN}\s+fortnights?\b", re.IGNORECASE)
+_FORTNIGHT_BARE_RE = re.compile(r"\bfortnight\b", re.IGNORECASE)
+_DURATION_RE = re.compile(
+    rf"\b{_NUM_PATTERN}\s+(years?|months?|weeks?|days?)\b",
     re.IGNORECASE,
 )
-_MONTHS_RE = re.compile(
-    rf"(?:\b(?:within|in|next)\s+{_NUM_PATTERN}\s+months?\b|\b{_NUM_PATTERN}\s+months?\s+from\b)",
-    re.IGNORECASE,
-)
-_WEEKS_RE = re.compile(
-    rf"(?:\b(?:within|in|next)\s+{_NUM_PATTERN}\s+weeks?\b|\b{_NUM_PATTERN}\s+weeks?\s+from\b)",
-    re.IGNORECASE,
-)
-_DAYS_RE = re.compile(
-    rf"(?:\b(?:within|in|next)\s+{_NUM_PATTERN}\s+days?\b|\b{_NUM_PATTERN}\s+days?\s+from\b)",
+
+_RECEIPT_OF_COPY_RE = re.compile(
+    r"\breceipt\s+of\s+(?:a\s+)?(?:certified\s+|authenticated\s+)?copy\b|\bfrom\s+(?:the\s+)?date\s+of\s+receipt\b",
     re.IGNORECASE,
 )
 _IMMEDIATELY_RE = re.compile(
     r"\bimmediately\b|\bforthwith\b|\bat once\b|\burgently\b",
     re.IGNORECASE,
 )
+_NEXT_HEARING_RE = re.compile(
+    r"\b(?:next\s+(?:date\s+of\s+)?(?:hearing|listing)|next\s+listing|next\s+date)\b",
+    re.IGNORECASE,
+)
+_EVENT_TRIGGERED_RE = re.compile(
+    r"\b(?:as\s+expeditiously\s+as\s+possible|expeditiously|at\s+the\s+earliest|"
+    r"without\s+(?:any\s+)?delay|reasonable\s+(?:time|period)|(?:until|till)\s+further\s+orders)\b",
+    re.IGNORECASE,
+)
 
 
 def _to_int(value: str) -> Optional[int]:
-    token = value.lower().strip()
-    if token in _WORD_TO_INT:
-        return _WORD_TO_INT[token]
+    token = re.sub(r"\s+", " ", value.lower().strip())
+    if token in _SINGLE_WORDS:
+        return _SINGLE_WORDS[token]
+    if token in _TENS_WORDS:
+        return _TENS_WORDS[token]
+    parts = re.split(r"[-\s]+", token)
+    if len(parts) == 2 and parts[0] in _TENS_WORDS and parts[1] in _UNIT_WORDS:
+        return _TENS_WORDS[parts[0]] + _UNIT_WORDS[parts[1]]
     try:
         parsed = int(token)
         return parsed if parsed >= 0 else None
@@ -100,18 +145,86 @@ def _to_int(value: str) -> Optional[int]:
         return None
 
 
-def _first_match_int(match: re.Match[str]) -> Optional[int]:
-    for group in match.groups():
-        if group is not None:
-            return _to_int(group)
-    return None
-
-
 def _safe_date(year: int, month: int, day: int) -> Optional[date]:
     try:
         return date(year, month, day)
     except ValueError:
         return None
+
+
+def _collapse_parenthetical_numbers(text: str) -> str:
+    """Collapse Indian legal doublets like '4 (four)' or 'three (3)' for duration parsing."""
+    normalized = text.replace("’", "'").replace("‘", "'")
+    normalized = _PAREN_NUM_WORD_RE.sub(r"\1", normalized)
+    normalized = _PAREN_WORD_NUM_RE.sub(r"\2", normalized)
+    return normalized
+
+
+def _extract_relative_delta(raw: str) -> Optional[timedelta | relativedelta]:
+    """Extract a relative duration delta from Indian legal deadline phrasing."""
+    cleaned = _collapse_parenthetical_numbers(raw)
+
+    m_fn = _FORTNIGHT_NUM_RE.search(cleaned)
+    if m_fn:
+        count = _to_int(m_fn.group(1))
+        if count is not None and count > 0:
+            return timedelta(days=count * 14)
+    if _FORTNIGHT_BARE_RE.search(cleaned):
+        return timedelta(days=14)
+
+    for match in _DURATION_RE.finditer(cleaned):
+        count = _to_int(match.group(1))
+        unit = match.group(2).lower()
+        if count is None:
+            continue
+        if unit.startswith("year") and count > 0:
+            return relativedelta(years=count)
+        if unit.startswith("month") and count > 0:
+            return relativedelta(months=count)
+        if unit.startswith("week") and count > 0:
+            return timedelta(days=count * 7)
+        if unit.startswith("day") and count >= 0:
+            return timedelta(days=count)
+
+    return None
+
+
+def _extract_literal_dates(raw: str) -> list[date]:
+    """Extract all valid calendar dates in text order without overlapping spans."""
+    found: list[tuple[int, int, date]] = []
+
+    for m in _ISO_RE.finditer(raw):
+        parsed = _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if parsed:
+            found.append((m.start(), m.end(), parsed))
+
+    for m in _DMY_NUMERIC_RE.finditer(raw):
+        parsed = _safe_date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        if parsed:
+            found.append((m.start(), m.end(), parsed))
+
+    for m in _DMY_TEXT_RE.finditer(raw):
+        month = _MONTH_MAP.get(m.group(2).lower())
+        if month:
+            parsed = _safe_date(int(m.group(3)), month, int(m.group(1)))
+            if parsed:
+                found.append((m.start(), m.end(), parsed))
+
+    for m in _MDY_TEXT_RE.finditer(raw):
+        month = _MONTH_MAP.get(m.group(1).lower())
+        if month:
+            parsed = _safe_date(int(m.group(3)), month, int(m.group(2)))
+            if parsed:
+                found.append((m.start(), m.end(), parsed))
+
+    found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    deduped: list[date] = []
+    last_end = -1
+    for start, end, parsed in found:
+        if start >= last_end:
+            deduped.append(parsed)
+            last_end = end
+    return deduped
 
 
 def parse_iso_date(value: object) -> Optional[date]:
@@ -133,97 +246,127 @@ def parse_iso_date(value: object) -> Optional[date]:
         return None
 
 
+def resolve_deadline(
+    raw_deadline: Optional[str],
+    reference_date: Optional[date] = None,
+    today: Optional[date] = None,
+) -> DeadlineResolution:
+    """Resolve a raw court deadline expression into a structured DeadlineResolution.
+
+    Relative durations are evaluated before embedded literal dates so expressions
+    like 'within 6 weeks from the date of order dated 01.02.2020' resolve relative
+    to the cited order date instead of returning the order date itself.
+    """
+    if not raw_deadline or not raw_deadline.strip():
+        return DeadlineResolution(
+            resolved_date=None,
+            anchor_type="none",
+            is_ambiguous=False,
+            note=None,
+        )
+
+    raw = raw_deadline.strip()
+    base = reference_date or today or date.today()
+
+    # Exact ISO date fast-path (rejects impossible dates like 2024-02-31)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        parsed = parse_iso_date(raw)
+        if parsed:
+            return DeadlineResolution(
+                resolved_date=parsed.isoformat(),
+                anchor_type="explicit_date",
+                is_ambiguous=False,
+                note=None,
+            )
+        return DeadlineResolution(
+            resolved_date=None,
+            anchor_type="unparsed",
+            is_ambiguous=True,
+            note=f"Invalid calendar date in deadline: '{raw}'.",
+        )
+
+    # 1. Receipt-of-copy anchored deadlines (only compute tentative date if reference exists)
+    if _RECEIPT_OF_COPY_RE.search(raw):
+        delta = _extract_relative_delta(raw)
+        literal_dates = _extract_literal_dates(raw)
+        copy_anchor = literal_dates[-1] if literal_dates else reference_date
+        resolved = (
+            (copy_anchor + delta).isoformat()
+            if (copy_anchor is not None and delta is not None)
+            else None
+        )
+        return DeadlineResolution(
+            resolved_date=resolved,
+            anchor_type="receipt_of_copy",
+            is_ambiguous=True,
+            note="Clock runs from receipt of certified copy, not order date.",
+        )
+
+    # 2. Relative durations BEFORE embedded literal dates
+    delta = _extract_relative_delta(raw)
+    if delta is not None:
+        literal_dates = _extract_literal_dates(raw)
+        anchor = literal_dates[-1] if literal_dates else base
+        return DeadlineResolution(
+            resolved_date=(anchor + delta).isoformat(),
+            anchor_type="order_date",
+            is_ambiguous=False,
+            note=None,
+        )
+
+    # 3. Embedded explicit dates and date ranges (ranges resolve to end date)
+    literal_dates = _extract_literal_dates(raw)
+    if literal_dates:
+        return DeadlineResolution(
+            resolved_date=literal_dates[-1].isoformat(),
+            anchor_type="explicit_date",
+            is_ambiguous=False,
+            note=None,
+        )
+
+    # 4. Urgent unspecified directives -> 7-day compliance window pending review
+    if _IMMEDIATELY_RE.search(raw):
+        return DeadlineResolution(
+            resolved_date=(base + timedelta(days=7)).isoformat(),
+            anchor_type="urgent_unspecified",
+            is_ambiguous=True,
+            note="No numeric deadline stated; defaulted to 7 days pending reviewer confirmation.",
+        )
+
+    # 5. Next hearing / listing anchored deadlines
+    if _NEXT_HEARING_RE.search(raw):
+        return DeadlineResolution(
+            resolved_date=None,
+            anchor_type="next_hearing",
+            is_ambiguous=True,
+            note="Deadline anchored to next court hearing; no calendar date specified.",
+        )
+
+    # 6. Event-triggered / open-ended deadlines
+    if _EVENT_TRIGGERED_RE.search(raw):
+        return DeadlineResolution(
+            resolved_date=None,
+            anchor_type="event_triggered",
+            is_ambiguous=True,
+            note="Event-triggered or open-ended deadline; no fixed calendar date.",
+        )
+
+    # 7. Unparseable non-empty expression
+    return DeadlineResolution(
+        resolved_date=None,
+        anchor_type="unparsed",
+        is_ambiguous=True,
+        note=f"Could not parse deadline expression: '{raw}'.",
+    )
+
+
 def standardize_deadline(
     raw_deadline: Optional[str],
     reference_date: Optional[date] = None,
     today: Optional[date] = None,
 ) -> Optional[str]:
-    """Convert a raw court deadline expression into an ISO date string (YYYY-MM-DD).
-
-    Relative deadlines are anchored to `reference_date` (typically the judgment's
-    `date_of_order`), falling back to `today` or `date.today()`.
-    Returns `None` when the expression is empty or cannot be parsed reliably.
-    """
-    if not raw_deadline or not raw_deadline.strip():
-        return None
-
-    raw = raw_deadline.strip()
-    base = reference_date or today or date.today()
-
-    # Exact ISO date (rejects impossible dates like 2024-02-31)
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-        parsed = parse_iso_date(raw)
-        return parsed.isoformat() if parsed else None
-
-    # Embedded ISO date (e.g. "on or before 2025-06-30")
-    m = _ISO_RE.search(raw)
-    if m:
-        parsed = _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        if parsed:
-            return parsed.isoformat()
-
-    # Indian numeric date DD.MM.YYYY / DD/MM/YYYY / DD-MM-YYYY
-    m = _DMY_NUMERIC_RE.search(raw)
-    if m:
-        parsed = _safe_date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
-        if parsed:
-            return parsed.isoformat()
-
-    # Textual DD Month YYYY (e.g. "31st March 2025", "on or before 15 Nov, 2024")
-    m = _DMY_TEXT_RE.search(raw)
-    if m:
-        month = _MONTH_MAP.get(m.group(2).lower())
-        if month:
-            parsed = _safe_date(int(m.group(3)), month, int(m.group(1)))
-            if parsed:
-                return parsed.isoformat()
-
-    # Textual Month DD, YYYY (e.g. "March 31, 2025")
-    m = _MDY_TEXT_RE.search(raw)
-    if m:
-        month = _MONTH_MAP.get(m.group(1).lower())
-        if month:
-            parsed = _safe_date(int(m.group(3)), month, int(m.group(2)))
-            if parsed:
-                return parsed.isoformat()
-
-    # Relative: fortnight
-    if _FORTNIGHT_RE.search(raw):
-        return (base + timedelta(days=14)).isoformat()
-
-    # Relative: years (calendar-exact via relativedelta)
-    m = _YEARS_RE.search(raw)
-    if m:
-        count = _first_match_int(m)
-        if count is not None and count > 0:
-            return (base + relativedelta(years=count)).isoformat()
-
-    # Relative: months (calendar-exact via relativedelta)
-    m = _MONTHS_RE.search(raw)
-    if m:
-        count = _first_match_int(m)
-        if count is not None and count > 0:
-            return (base + relativedelta(months=count)).isoformat()
-
-    # Relative: weeks
-    m = _WEEKS_RE.search(raw)
-    if m:
-        count = _first_match_int(m)
-        if count is not None and count > 0:
-            return (base + timedelta(days=count * 7)).isoformat()
-
-    # Relative: days
-    m = _DAYS_RE.search(raw)
-    if m:
-        count = _first_match_int(m)
-        if count is not None and count >= 0:
-            return (base + timedelta(days=count)).isoformat()
-
-    # Urgent directives -> 7-day compliance window per project spec
-    if _IMMEDIATELY_RE.search(raw):
-        return (base + timedelta(days=7)).isoformat()
-
-    return None
+    """Convert a raw court deadline expression into an ISO date string (YYYY-MM-DD)."""
+    return resolve_deadline(raw_deadline, reference_date=reference_date, today=today).resolved_date
 
 
 # Backwards-compatible alias
