@@ -1,67 +1,74 @@
-"""
-Queries for upcoming deadlines and dispatches emails via Resend.
-"""
+from __future__ import annotations
 
-import os
 import logging
-from datetime import date, timedelta, datetime
-from typing import List, Dict, Any
-from sqlalchemy.orm import Session
-from db.models_sql import Directive, Case, ActionPlan, Alert
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
 
-# Graceful fallback if Resend isn't installed yet
+from sqlalchemy.orm import Session, joinedload
+
+from core.config import get_settings
+from db.models_sql import ActionPlan, Alert, ComplianceStatus, Directive, DirectiveReviewStatus
+
 try:
     import resend
+
     RESEND_AVAILABLE = True
 except ImportError:
     RESEND_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
-# Config from environment
-RESEND_API_KEY = os.getenv("RESEND_API_KEY")
 
-# Resend Strict Requirement: Until you verify a custom domain, you MUST use their testing email.
-SENDER_EMAIL = os.getenv("SENDER_EMAIL", "onboarding@resend.dev")
-DEMO_OFFICER_EMAIL = os.getenv("DEMO_OFFICER_EMAIL", "officer@example.com")
-
-# Initialize the Resend client globally if the key exists
-if RESEND_API_KEY and RESEND_AVAILABLE:
-    resend.api_key = RESEND_API_KEY
+def _utc_today() -> date:
+    return datetime.now(timezone.utc).date()
 
 
-def run_alert_check(db: Session) -> Dict[str, Any]:
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def run_alert_check(db: Session) -> dict[str, Any]:
+    """Find verified, non-appealed, uncomplied directives with approaching deadlines.
+
+    Separates `sent`, `simulated`, and `failed` outcomes honestly and deduplicates
+    repeat alerts sent for the same directive on the same UTC day.
     """
-    Finds verified, uncomplied directives with a deadline <= 7 days away.
-    Sends an email alert and logs it to the database.
-    """
-    today = date.today()
-    target_date = today + timedelta(days=7)
+    settings = get_settings()
+    today = _utc_today()
+    day_start = datetime.combine(today, time.min, tzinfo=timezone.utc)
+    cutoff_date = today + timedelta(days=settings.alert_window_days)
 
-    # LOGIC FROM PDF: 
-    # verified directives WHERE deadline <= today + 7 days AND status != complied
     target_directives = (
         db.query(Directive)
-        .join(ActionPlan)
-        .filter(Directive.status == "verified")
-        .filter(Directive.deadline != None)
-        .filter(Directive.deadline <= target_date)
-        .filter(ActionPlan.status != "complied")
+        .join(ActionPlan, ActionPlan.directive_id == Directive.id)
+        .options(joinedload(Directive.case), joinedload(Directive.action_plan))
+        .filter(Directive.status == DirectiveReviewStatus.VERIFIED)
+        .filter(Directive.appeal_flag.is_(False))
+        .filter(Directive.deadline.isnot(None))
+        .filter(Directive.deadline <= cutoff_date)
+        .filter(ActionPlan.status != ComplianceStatus.COMPLIED.value)
+        .filter(ActionPlan.status != ComplianceStatus.REJECTED.value)
         .all()
     )
 
     alerts_sent = 0
+    alerts_simulated = 0
+    alerts_failed = 0
     skipped = 0
 
     for directive in target_directives:
-        # Check if we already sent an alert for this directive today to prevent spam
-        already_sent_today = (
+        recent_alert = (
             db.query(Alert)
             .filter(Alert.directive_id == directive.id)
-            .filter(Alert.sent_at >= today)
+            .order_by(Alert.sent_at.desc())
             .first()
         )
-        if already_sent_today:
+        recent_ts = _as_utc(recent_alert.sent_at) if recent_alert else None
+        if recent_ts is not None and recent_ts >= day_start and recent_alert.status in ("sent", "simulated"):
             skipped += 1
             continue
 
@@ -69,65 +76,74 @@ def run_alert_check(db: Session) -> Dict[str, Any]:
         case_number = directive.case.case_number if directive.case else "Unknown Case"
         department = directive.responsible_entity or "Unknown Department"
         action_text = directive.action_plan.action if directive.action_plan else "Review directive"
+        urgency_prefix = "OVERDUE" if days_remaining < 0 else f"{days_remaining}d left"
 
-        # Construct Email (Exact format from PDF)
-        subject = f"❗️ Action Required: [{case_number}]"
-        body = f"""
-Directive: {directive.directive_text}
-Department: {department}
-Deadline: {directive.deadline.isoformat()}
-Days Remaining: {days_remaining}
-
-Action Required: {action_text}
-
-Link: /dashboard
-        """.strip()
-
-        # Send Email
-        success = _send_email(to_email=DEMO_OFFICER_EMAIL, subject=subject, body=body)
-
-        # Log to Database
-        alert_log = Alert(
-            directive_id=directive.id,
-            officer_email=DEMO_OFFICER_EMAIL,
-            sent_at=datetime.now(),
-            deadline=directive.deadline,
-            status="sent" if success else "failed_or_simulated"
+        subject = f"Action Required ({urgency_prefix}): [{case_number}]"
+        body = (
+            f"Directive: {directive.directive_text}\n"
+            f"Department: {department}\n"
+            f"Deadline: {directive.deadline.isoformat()}\n"
+            f"Days Remaining: {days_remaining}\n\n"
+            f"Action Required: {action_text}\n\n"
+            f"Open Dashboard: /dashboard"
         )
-        db.add(alert_log)
-        alerts_sent += 1
+
+        outcome = _send_email(
+            to_email=settings.demo_officer_email,
+            subject=subject,
+            body=body,
+        )
+
+        db.add(
+            Alert(
+                directive_id=directive.id,
+                officer_email=settings.demo_officer_email,
+                sent_at=datetime.now(timezone.utc),
+                deadline=directive.deadline,
+                status=outcome,
+            )
+        )
+        if outcome == "sent":
+            alerts_sent += 1
+        elif outcome == "simulated":
+            alerts_simulated += 1
+        else:
+            alerts_failed += 1
 
     db.commit()
-    
+
     return {
         "message": "Alert check completed",
         "alerts_sent": alerts_sent,
+        "alerts_simulated": alerts_simulated,
+        "alerts_failed": alerts_failed,
         "skipped_already_sent": skipped,
-        "targets_found": len(target_directives)
+        "targets_found": len(target_directives),
+        "window_days": settings.alert_window_days,
     }
 
 
-def _send_email(to_email: str, subject: str, body: str) -> bool:
-    """Dispatches the email via Resend, with a simulated fallback for dev."""
-    if not RESEND_AVAILABLE or not RESEND_API_KEY:
-        logger.info(f"SIMULATED EMAIL to {to_email} | Subject: {subject} | Body: {body[:30]}...")
-        return False
+def _send_email(to_email: str, subject: str, body: str) -> str:
+    """Dispatch email via Resend; return 'sent', 'simulated', or 'failed'."""
+    settings = get_settings()
+    if not RESEND_AVAILABLE or not settings.resend_api_key:
+        logger.info("SIMULATED ALERT to %s | Subject: %s", to_email, subject)
+        return "simulated"
 
-    # Standard Resend payload structure for sending plain text emails
+    resend.api_key = settings.resend_api_key
     params = {
-        "from": SENDER_EMAIL,
+        "from": settings.sender_email,
         "to": [to_email],
         "subject": subject,
         "text": body,
     }
-    
     try:
         response = resend.Emails.send(params)
-        # Resend returns a dict containing the 'id' of the sent email on success
-        if "id" in response:
-            logger.info(f"Email sent successfully via Resend. ID: {response['id']}")
-            return True
-        return False
-    except Exception as e:
-        logger.error(f"Resend API Error: {e}")
-        return False
+        if isinstance(response, dict) and response.get("id"):
+            logger.info("Alert email sent via Resend. ID=%s", response["id"])
+            return "sent"
+        logger.error("Unexpected Resend response: %r", response)
+        return "failed"
+    except Exception as exc:
+        logger.error("Resend API error: %s", exc)
+        return "failed"

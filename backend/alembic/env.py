@@ -1,55 +1,61 @@
-"""
-Alembic migration environment.
-target_metadata is wired to Base.metadata so --autogenerate works correctly.
-"""
+"""Alembic migration environment."""
+
+from __future__ import annotations
 
 from logging.config import fileConfig
-from sqlalchemy import engine_from_config, pool
-from alembic import context
 
-# Load .env before importing models so DATABASE_URL is set
-import os
-from dotenv import load_dotenv
-load_dotenv()
+from alembic import context
+from sqlalchemy import engine_from_config, pool
+
+from core.config import get_settings
+from db.database import Base
+import db.models_sql  # noqa: F401 — registers all ORM models
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Wire up our SQLAlchemy models so autogenerate can diff them
-from db.database import Base
-import db.models_sql  # noqa: F401 — registers all ORM models
-
 target_metadata = Base.metadata
 
 
+def _get_database_url() -> str:
+    # Prefer an explicit -x db_url or programmatic sqlalchemy.url override when set,
+    # otherwise fall back to application Settings (which loads backend/.env).
+    configured = config.get_main_option("sqlalchemy.url")
+    if configured and configured != "driver://user:pass@localhost/dbname":
+        return configured
+    return get_settings().resolved_database_url
+
+
 def run_migrations_offline() -> None:
-    url = config.get_main_option("sqlalchemy.url") or os.getenv("DATABASE_URL")
+    url = _get_database_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        render_as_batch=url.startswith("sqlite"),
     )
     with context.begin_transaction():
         context.run_migrations()
 
 
 def run_migrations_online() -> None:
-    # Override sqlalchemy.url from environment so alembic.ini doesn't need hardcoded creds
+    url = _get_database_url()
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = os.getenv(
-        "DATABASE_URL",
-        configuration.get("sqlalchemy.url", ""),
-    )
+    configuration["sqlalchemy.url"] = url
     connectable = engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            render_as_batch=url.startswith("sqlite"),
+        )
         with context.begin_transaction():
             context.run_migrations()
 

@@ -1,48 +1,39 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import { getConfidenceConfig } from "@/lib/ui-config";
 
 interface ConfidenceBarProps {
-  score: number; // Float 0.0 to 1.0 from FastAPI Layer 4
+  score: number | null | undefined;
   label?: string;
   showLabel?: boolean;
-  animate?: boolean;
 }
 
 export default function ConfidenceBar({
   score,
   label,
   showLabel = true,
-  animate = true,
 }: ConfidenceBarProps) {
+  const valid = typeof score === "number" && !Number.isNaN(score);
+  const clamped = valid ? Math.max(0, Math.min(1, score)) : 0;
   const cfg = getConfidenceConfig(score);
-  const targetPct = Math.round(score * 100);
-  const [width, setWidth] = useState(animate ? 0 : targetPct);
-
-  useEffect(() => {
-    if (!animate) return;
-    const t = setTimeout(() => setWidth(targetPct), 100);
-    return () => clearTimeout(t);
-  }, [score, animate, targetPct]);
+  const pct = Math.round(clamped * 100);
 
   return (
     <div className="space-y-1.5">
       {showLabel && (
-        <div className="flex items-center justify-between text-[11px]">
+        <div className="flex items-center justify-between gap-3 text-[12px]">
           <span className="text-ink-secondary">{label ?? cfg.label}</span>
-          <span className="font-mono font-medium" style={{ color: cfg.color }}>
-            {cfg.emoji} {targetPct}%
+          <span className="tabular-nums font-medium text-ink-primary">
+            {valid ? `${pct}%` : "—"}
           </span>
         </div>
       )}
-      <div className="h-1.5 bg-bg-elevated rounded-full overflow-hidden">
+      <div className="h-[3px] bg-bg-elevated rounded-full overflow-hidden">
         <div
-          className="h-full rounded-full transition-all duration-700 ease-out"
+          className="h-full rounded-full transition-[width] duration-300 ease-out"
           style={{
-            width: `${width}%`,
-            background: cfg.color,
-            boxShadow: `0 0 6px ${cfg.color}60`,
+            width: valid ? `${pct}%` : "0%",
+            backgroundColor: cfg.color,
           }}
         />
       </div>
@@ -50,16 +41,23 @@ export default function ConfidenceBar({
   );
 }
 
-export function ConfidenceBadge({ score }: { score: number }) {
+export function ConfidenceBadge({ score }: { score: number | null | undefined }) {
+  const valid = typeof score === "number" && !Number.isNaN(score);
   const cfg = getConfidenceConfig(score);
-  const targetPct = Math.round(score * 100);
-  
+  const pct = valid ? `${Math.round(score * 100)}%` : "—";
+
   return (
     <span
-      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-medium border"
-      style={{ color: cfg.color, background: `${cfg.color}15`, borderColor: `${cfg.color}40` }}
+      className="inline-flex items-center gap-1.5 text-[13px] font-medium tabular-nums"
+      style={{ color: valid ? "#e8ecf2" : "#6f7989" }}
+      title={`AI extraction confidence: ${cfg.label}`}
     >
-      {cfg.emoji} {targetPct}%
+      <span
+        aria-hidden="true"
+        className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+        style={{ backgroundColor: cfg.color }}
+      />
+      {pct}
     </span>
   );
 }

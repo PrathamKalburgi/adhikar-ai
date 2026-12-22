@@ -1,10 +1,25 @@
 import type { Metadata } from "next";
+import { Figtree, IBM_Plex_Mono } from "next/font/google";
 import "./globals.css";
 
+const figtree = Figtree({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-figtree",
+  display: "swap",
+});
+
+const ibmPlexMono = IBM_Plex_Mono({
+  subsets: ["latin"],
+  weight: ["400", "500", "600"],
+  variable: "--font-ibm-mono",
+  display: "swap",
+});
+
 export const metadata: Metadata = {
-  title: "AdhikarAI — Court Compliance Intelligence",
+  title: "AdhikarAI — Judicial Compliance Workbench",
   description:
-    "AI-powered court order extraction, review, and compliance tracking for government departments.",
+    "Extract directives from court judgments, verify every line against its source PDF, and track departmental compliance.",
 };
 
 export default function RootLayout({
@@ -13,15 +28,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en">
-      <head>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link
-          rel="preconnect"
-          href="https://fonts.gstatic.com"
-          crossOrigin="anonymous"
-        />
-      </head>
+    <html lang="en" className={`${figtree.variable} ${ibmPlexMono.variable}`}>
       <body className="min-h-screen bg-bg-primary text-ink-primary font-sans antialiased">
         {children}
       </body>

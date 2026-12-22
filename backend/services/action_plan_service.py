@@ -1,172 +1,254 @@
-import os
-import json
-import time
-import logging
-import google.generativeai as genai
-from typing import Dict, Any
+from __future__ import annotations
 
-# Configure Gemini using the API key from your .env file
-api_key = os.getenv("GEMINI_API_KEY")
-if api_key:
-    genai.configure(api_key=api_key)
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from typing import Any, Literal, Optional
+
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+from core.config import get_settings
+from normalization.date_standardizer import parse_iso_date
+from services.extraction_service import (
+    _extract_usage_tokens,
+    build_model_chain,
+    is_fallback_worthy_error,
+    resolve_thinking_level,
+)
 
 logger = logging.getLogger(__name__)
 
-# MATCHING THE PPT/ARCHITECTURE EXACTLY to avoid judge scrutiny
-MODEL_NAME = "gemini-2.5-flash" 
+VALID_NATURES = ("administrative", "legislative", "infrastructural")
+FROZEN_APPEAL_TEXT = "FROZEN — Directive under appeal. No action until appeal resolved."
 
-# Stronger System Prompt to reduce hallucinations and enforce strict JSON rules
 SYSTEM_PROMPT = """
 You are a government legal compliance planning engine.
+Convert a single court directive into a concise, immediately executable operational compliance plan.
 
-Your task is to convert court directives into operational compliance plans for government departments.
+Rules:
+- Return ONLY valid JSON matching the requested schema.
+- Do NOT invent departments, deadlines, statutory sections, or obligations not supported by the directive.
+- Keep `action` concise and operational (1 sentence).
+- `compliance_steps` MUST contain exactly 3 concrete, ordered steps assigned to the department.
+- `nature` MUST be one of: administrative, legislative, infrastructural.
+- `timeline_days` must match the provided deterministic timeline (or null if none was provided).
+""".strip()
 
-STRICT RULES:
-- Return ONLY valid JSON
-- Do NOT use markdown
-- Do NOT explain reasoning
-- Do NOT invent facts
-- Keep actions concise and operational
-- compliance_steps must contain exactly 3 steps
-- nature must be one of:
-  administrative
-  legislative
-  infrastructural
-- timeline_days must be an integer
-- If information is unclear, make conservative assumptions
-"""
 
-# Allowed enums for validation
-VALID_NATURES = ["administrative", "legislative", "infrastructural"]
+class ActionPlanSchema(BaseModel):
+    action: str
+    department: str
+    timeline_days: Optional[int] = Field(default=None, ge=0)
+    nature: Literal["administrative", "legislative", "infrastructural"] = "administrative"
+    appeal_consideration: str = "No active appeal"
+    compliance_steps: list[str] = Field(default_factory=list)
 
-def _validate_action_plan(plan_data: Dict[str, Any], default_dept: str, default_timeline: int, appeal_flag: bool, duration: float) -> Dict[str, Any]:
+
+def compute_appeal_consideration(appeal_flag: bool, existing: Optional[str] = None) -> str:
+    if appeal_flag:
+        return FROZEN_APPEAL_TEXT
+    if existing and existing != FROZEN_APPEAL_TEXT:
+        return existing.strip()
+    return "No active appeal"
+
+
+def compute_timeline_days(
+    deadline_iso: Optional[str],
+    reference_date: Optional[date] = None,
+) -> Optional[int]:
+    """Compute days remaining from reference_date (or today) to deadline.
+
+    Returns None when no deadline exists; returns 0 when already overdue.
     """
-    Cleans, validates, and sanitizes the parsed JSON from Gemini.
-    Includes execution timing, generation source tracking, and whitespace stripping.
-    """
-    
-    # DB-Safe Sanitization for integer casting
-    try:
-        timeline = int(plan_data.get("timeline_days", default_timeline))
-    except (ValueError, TypeError):
-        timeline = default_timeline
+    target = parse_iso_date(deadline_iso)
+    if target is None:
+        return None
+    base = reference_date or date.today()
+    return max(0, (target - base).days)
 
-    # JSON Schema Validation (Enum Enforcement)
-    nature = str(plan_data.get("nature", "administrative")).lower().strip()
+
+def _validate_action_plan(
+    plan_data: dict[str, Any],
+    default_dept: Optional[str],
+    default_timeline: Optional[int],
+    appeal_flag: bool,
+    duration: float,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+) -> dict[str, Any]:
+    timeline = default_timeline
+    raw_timeline = plan_data.get("timeline_days")
+    if timeline is None and raw_timeline is not None and not isinstance(raw_timeline, bool):
+        try:
+            candidate = int(raw_timeline)
+            timeline = candidate if candidate >= 0 else None
+        except (ValueError, TypeError):
+            timeline = None
+
+    nature = str(plan_data.get("nature") or "administrative").lower().strip()
     if nature not in VALID_NATURES:
         nature = "administrative"
 
-    # ELITE UPGRADE: Enforce EXACTLY 3 steps deterministically + Sanitize
-    steps_raw = plan_data.get("compliance_steps", [])
+    steps_raw = plan_data.get("compliance_steps") or []
     if not isinstance(steps_raw, list):
         steps_raw = []
-        
-    # Cast to string and strip whitespace for every step to prevent weird artifacts
-    steps = [str(step).strip() for step in steps_raw]
-    
-    # Truncate if Gemini hallucinated extra steps
-    steps = steps[:3]
-    
-    # Pad if Gemini returned too few steps
+    steps = [str(step).strip() for step in steps_raw if str(step).strip()][:3]
     while len(steps) < 3:
-        steps.append(f"Step {len(steps)+1}: Additional compliance action required")
-
-    if appeal_flag:
-        appeal_consideration = "FROZEN — Directive under appeal.\nNo action until appeal resolved."
-    else:
-        appeal_consideration = str(plan_data.get("appeal_consideration", "No active appeal")).strip()
+        steps.append(f"Step {len(steps) + 1}: Complete required departmental compliance verification")
 
     return {
-        "action": str(plan_data.get("action", "Review directive compliance.")).strip(),
-        "department": str(plan_data.get("department", default_dept)).strip(),
+        "action": str(plan_data.get("action") or "Review directive compliance requirements.").strip(),
+        "department": str(plan_data.get("department") or default_dept or "Unassigned Department").strip(),
         "timeline_days": timeline,
         "nature": nature,
-        "appeal_consideration": appeal_consideration,
+        "appeal_consideration": compute_appeal_consideration(
+            appeal_flag,
+            plan_data.get("appeal_consideration"),
+        ),
         "compliance_steps": steps,
-        "generation_source": "llm",                   # Proves the LLM succeeded
-        "generation_time_seconds": duration           # Visceral proof of speed
+        "generation_source": "llm",
+        "generation_time_seconds": duration,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
     }
 
 
-def generate_action_plan(directive_text: str, department: str, appeal_flag: bool, timeline_days: int = 30) -> Dict[str, Any]:
-    """
-    Generates an action plan for a single directive using Gemini.
-    Incorporates retries, timeouts, deterministic timeline injection, and execution timing.
-    """
-    if not api_key:
-        logger.warning("GEMINI_API_KEY not set. Returning fallback action plan.")
+def _get_fallback_plan(
+    department: Optional[str],
+    timeline_days: Optional[int],
+    appeal_flag: bool,
+) -> dict[str, Any]:
+    return {
+        "action": "Review court directive and execute departmental compliance steps.",
+        "department": (department or "Unassigned Department").strip(),
+        "timeline_days": timeline_days,
+        "nature": "administrative",
+        "appeal_consideration": compute_appeal_consideration(appeal_flag),
+        "compliance_steps": [
+            "Step 1: Verify directive text and scope against the source court order",
+            "Step 2: Assign a responsible nodal officer within the department",
+            "Step 3: Execute action and upload compliance confirmation before deadline",
+        ],
+        "generation_source": "fallback",
+        "generation_time_seconds": 0.0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+    }
+
+
+def generate_action_plan(
+    directive_text: str,
+    department: Optional[str],
+    appeal_flag: bool,
+    timeline_days: Optional[int] = None,
+    client: Optional[genai.Client] = None,
+) -> dict[str, Any]:
+    """Generate an operational compliance plan via fast free-tier Gemini chain."""
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        logger.warning("GEMINI_API_KEY not set; using deterministic fallback action plan.")
         return _get_fallback_plan(department, timeline_days, appeal_flag)
 
-    # Prompt forces Gemini to rely on the deterministic timeline
-    prompt = f"""
-    Generate ONLY actionable compliance steps explicitly supported by the directive.
-    Do not invent departments, timelines, or legal obligations not present or inferable from the directive.
-    
-    Directive: "{directive_text}"
-    Target Department: "{department or 'Unknown'}"
-    Deterministic Timeline: {timeline_days} days
-    Is under appeal: {appeal_flag}
-    """
-
-    model = genai.GenerativeModel(
-        model_name=MODEL_NAME,
-        system_instruction=SYSTEM_PROMPT,
-        generation_config={"response_mime_type": "application/json"}
+    timeline_label = f"{timeline_days} days" if timeline_days is not None else "Not specified"
+    prompt = (
+        f'Directive: "{directive_text}"\n'
+        f'Target Department: "{department or "Unknown"}"\n'
+        f"Deterministic Timeline: {timeline_label}\n"
+        f"Under Appeal / Stay: {appeal_flag}"
     )
 
-    # Retry Logic (Enterprise Grade)
-    for attempt in range(3):
-        try:
-            
-            start_time = time.time()
-            
-            # Timeout Protection
-            response = model.generate_content(
-                prompt,
-                request_options={"timeout": 20.0}
-            )
-            
-            # Calculate the execution duration
-            duration = round(time.time() - start_time, 2)
-            logger.info(f"Action plan generated successfully in {duration}s")
-            
-            plan_data = json.loads(response.text)
-            
-            # Delegate all sanitization to the validation function
-            return _validate_action_plan(
-                plan_data=plan_data, 
-                default_dept=department, 
-                default_timeline=timeline_days, 
-                appeal_flag=appeal_flag,
-                duration=duration
-            )
+    api_client = client or genai.Client(api_key=settings.gemini_api_key)
+    # Prefer fast Flash-Lite first, falling back upward only if unavailable/rate-limited.
+    model_chain = build_model_chain(
+        settings.gemini_plan_model,
+        [*reversed(settings.gemini_fallback_models_list), settings.gemini_model],
+    )
 
-        except Exception as e:
-            logger.error(f"Action plan failed on attempt {attempt + 1} for directive: {directive_text[:100]}... Error: {e}")
-            continue  # Move to the next attempt
-    
-    # If all 3 attempts fail, log it and return the safe fallback
-    logger.error(f"All 3 Gemini attempts failed for directive: {directive_text[:100]}...")
+    for model_name in model_chain:
+        config = types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_json_schema=ActionPlanSchema.model_json_schema(),
+            thinking_config=types.ThinkingConfig(
+                thinking_level=resolve_thinking_level(
+                    settings.gemini_plan_thinking_level,
+                    model_name=model_name,
+                )
+            ),
+        )
+        for attempt in range(1, 3):
+            try:
+                start = time.perf_counter()
+                response = api_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                duration = round(time.perf_counter() - start, 2)
+                parsed = ActionPlanSchema.model_validate_json(response.text or "{}")
+                tokens_in, tokens_out = _extract_usage_tokens(response)
+                return _validate_action_plan(
+                    plan_data=parsed.model_dump(),
+                    default_dept=department,
+                    default_timeline=timeline_days,
+                    appeal_flag=appeal_flag,
+                    duration=duration,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Action plan attempt %d/2 failed on %s for '%s...': %s",
+                    attempt,
+                    model_name,
+                    directive_text[:80],
+                    exc,
+                )
+                if is_fallback_worthy_error(exc) and model_name != model_chain[-1]:
+                    break
+                if attempt < 2:
+                    time.sleep(1)
+
     return _get_fallback_plan(department, timeline_days, appeal_flag)
 
 
-def _get_fallback_plan(department: str, timeline_days: int, appeal_flag: bool) -> Dict[str, Any]:
-    """Fallback used if LLM fails after retries, preventing DB transaction crashes."""
-    appeal_text = (
-        "FROZEN — Directive under appeal.\nNo action until appeal resolved." 
-        if appeal_flag else "No active appeal"
-    )
-    return {
-        "action": "Pending automated generation (LLM unavailable or failed)",
-        "department": str(department or "Unknown").strip(),
-        "timeline_days": timeline_days,
-        "nature": "administrative",
-        "appeal_consideration": appeal_text,
-        "compliance_steps": [
-            "Step 1: Manually review directive",
-            "Step 2: Assign compliance officer",
-            "Step 3: Execute required actions"
-        ],
-        "generation_source": "fallback",              # Proves fault-tolerance to judges
-        "generation_time_seconds": 0.0                # Instant fallback
-    }
+def generate_action_plans_for_case(normalized_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Generate all action plans concurrently *before* opening a DB write transaction."""
+    settings = get_settings()
+    order_date = parse_iso_date(normalized_data.get("date_of_order"))
+    tasks: list[tuple[str, Optional[str], bool, Optional[int]]] = []
+
+    for d in normalized_data.get("directives") or []:
+        text = (d.get("directive_text") or "").strip()
+        if not text:
+            continue
+        timeline_days = compute_timeline_days(d.get("deadline_resolved"), reference_date=order_date)
+        tasks.append(
+            (
+                text,
+                d.get("responsible_entity"),
+                bool(d.get("appeal_flag", False)),
+                timeline_days,
+            )
+        )
+
+    if not tasks:
+        return []
+
+    if not settings.gemini_api_key or len(tasks) == 1:
+        return [
+            generate_action_plan(text, dept, appeal, timeline)
+            for text, dept, appeal, timeline in tasks
+        ]
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    max_workers = max(1, min(settings.action_plan_max_workers, len(tasks)))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(generate_action_plan, text, dept, appeal, timeline, client)
+            for text, dept, appeal, timeline in tasks
+        ]
+        return [future.result() for future in futures]
