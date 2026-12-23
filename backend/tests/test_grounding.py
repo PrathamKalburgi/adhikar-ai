@@ -409,6 +409,168 @@ class TestGroundingVerifier:
         assert directives[0]["source_page"] == 20
         assert elapsed < 0.5
 
+    def test_skips_hybrid_vision_page_with_empty_or_sparse_text_layer(self):
+        long_text_p1 = (
+            "IN THE HIGH COURT OF KARNATAKA AT BENGALURU. "
+            "Preliminary recitals and detailed factual submissions regarding municipal stormwater "
+            "drainage maintenance across all administrative zones of Bengaluru. "
+            "The BBMP shall complete stormwater drain desilting within four weeks from today."
+        )
+        long_text_p3 = (
+            "FINAL DIGITAL ORDER PAGE THREE. "
+            "After hearing learned counsel for both parties and perusing the detailed status report, "
+            "affidavits, field inspection records, and technical compliance annexures placed on record "
+            "before this Honourable Court in the present writ petition, "
+            "the KSPCB shall submit an ambient air quality monitoring report forthwith before this Court."
+        )
+        assert len("".join(long_text_p3.split())) >= 250
+        pages = [
+            long_text_p1,
+            "",  # scanned image-only page (empty text layer)
+            long_text_p3,
+        ]
+        directives = [
+            {
+                "directive_text": "Desilt stormwater drains.",
+                "source_page": 1,
+                "source_quote": "The BBMP shall complete stormwater drain desilting within four weeks",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            },
+            {
+                "directive_text": "Restore lake embankment per scanned order.",
+                "source_page": 2,
+                "source_quote": "Restore the breached lake embankment and submit geo-tagged compliance photographs",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            },
+            {
+                "directive_text": "Submit air quality monitoring report.",
+                "source_page": 3,
+                "source_quote": "the KSPCB shall submit an ambient air quality monitoring report forthwith",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            },
+        ]
+        stats = ground_directives_against_pdf(
+            directives,
+            pages_text=pages,
+            extraction_mode="hybrid",
+            vision_pages={2, 3},
+        )
+        assert stats.verified == 2
+        assert stats.skipped == 1
+        assert stats.ungrounded == 0
+        assert directives[0]["grounding_status"] == "verified"
+        assert directives[1]["grounding_status"] == "skipped"
+        assert directives[1]["ambiguity_flag"] is True
+        assert "vision" in directives[1]["grounding_note"].lower()
+        assert "not found" not in directives[1]["grounding_note"].lower()
+        assert directives[2]["grounding_status"] == "verified"
+
+        # Sparse stamp-only text layer (<250 non-whitespace chars) on a vision page also skips
+        sparse_pages = [long_text_p1, "COURT STAMP ORDER COPY PAGE 2"]
+        sparse_directives = [
+            {
+                "directive_text": "Remove encroachment from scanned annexure.",
+                "source_page": 2,
+                "source_quote": "Remove unauthorized commercial shed constructed on survey number forty five",
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            }
+        ]
+        sparse_stats = ground_directives_against_pdf(
+            sparse_directives,
+            pages_text=sparse_pages,
+            extraction_mode="hybrid",
+            vision_pages=[2],
+        )
+        assert sparse_stats.skipped == 1
+        assert sparse_stats.ungrounded == 0
+        assert sparse_directives[0]["grounding_status"] == "skipped"
+
+    def test_fuzzy_grounding_rejects_single_digit_deadline_mismatch(self):
+        pages = [
+            "The Bruhat Bengaluru Mahanagara Palike shall complete stormwater drain desilting "
+            "and file a compliance report before this court within 8 weeks from today.",
+        ]
+        directives = [
+            {
+                "directive_text": "Complete stormwater drain desilting within 4 weeks.",
+                "source_page": 1,
+                "source_quote": (
+                    "The Bruhat Bengaluru Mahanagara Palike shall complete stormwater drain desilting "
+                    "and file a compliance report before this court within 4 weeks from today."
+                ),
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            }
+        ]
+        stats = ground_directives_against_pdf(directives, pages_text=pages, extraction_mode="text")
+        assert stats.ungrounded == 1
+        assert stats.verified == 0
+        assert directives[0]["grounding_status"] == "ungrounded"
+        assert "numeric" in directives[0]["grounding_note"].lower()
+
+    def test_fuzzy_grounding_guards_unit_single_digits_without_false_rejections(self):
+        unit_cases = [
+            ("days", "5", "9"),
+            ("day", "1", "3"),
+            ("week", "1", "4"),
+            ("months", "2", "6"),
+            ("month", "1", "3"),
+            ("years", "2", "5"),
+            ("year", "1", "4"),
+            ("hours", "4", "8"),
+            ("hour", "1", "6"),
+            ("no", "2", "7"),
+            ("crore", "5", "9"),
+            ("lakh", "3", "7"),
+            ("lakhs", "2", "8"),
+            ("percent", "5", "9"),
+        ]
+        for unit, actual_num, wrong_num in unit_cases:
+            pages = [
+                f"The competent municipal authority shall complete full compliance verification "
+                f"and pay or execute {actual_num} {unit} as directed by this Honble Court.",
+            ]
+            directives = [
+                {
+                    "directive_text": f"Comply with {wrong_num} {unit}.",
+                    "source_page": 1,
+                    "source_quote": (
+                        f"The competent municipal authority shall complete full compliance verification "
+                        f"and pay or execute {wrong_num} {unit} as directed by this Honble Court."
+                    ),
+                    "ambiguity_flag": False,
+                    "ambiguity_reason": None,
+                }
+            ]
+            stats = ground_directives_against_pdf(directives, pages_text=pages, extraction_mode="text")
+            assert stats.ungrounded == 1, f"Expected mismatch rejection for {actual_num} vs {wrong_num} {unit}"
+            assert directives[0]["grounding_status"] == "ungrounded"
+
+        # Non-unit single digit (paragraph index) must not cause spurious numeric mismatch
+        pages_para = [
+            "Paragraph 1. The BBMP shall complete stormwater drain desilting and submit an affidavit within four weeks.",
+        ]
+        directives_para = [
+            {
+                "directive_text": "Desilt drains and submit affidavit.",
+                "source_page": 1,
+                "source_quote": (
+                    "Paragraph 2. The BBMP shall complete stormwater drain desilting and submit an affidavit within four weeks."
+                ),
+                "ambiguity_flag": False,
+                "ambiguity_reason": None,
+            }
+        ]
+        stats_para = ground_directives_against_pdf(
+            directives_para, pages_text=pages_para, extraction_mode="text"
+        )
+        assert stats_para.verified == 1
+        assert directives_para[0]["grounding_status"] == "verified"
+
 
 def test_resolve_thinking_level_model_aware():
     # gemini-helium supports full MINIMAL..XHIGH

@@ -1112,3 +1112,151 @@ def test_concurrent_extract_and_upload_dedup_queues_single_job(client):
     # If the upload lost the race, its temp file must have been cleaned up
     if r2.status_code == 200:
         assert list(uploads.iterdir()) == []
+
+
+def test_edit_responsible_entity_and_deadline_sync_on_reload(client):
+    tc, tmp_path, _ = client
+    pdf_text = "ORDER: BBMP and BWSSB shall restore drains within 4 weeks of receipt of copy."
+    pdf_path = tmp_path / "edit_sync.pdf"
+    _make_sample_pdf(pdf_path, pdf_text)
+
+    extraction = _fake_extraction(
+        "WP-EDIT-SYNC",
+        "within 4 weeks of receipt of copy",
+        page_text=pdf_text,
+        source_quote="BBMP and BWSSB shall restore drains within 4 weeks of receipt of copy",
+    )
+    extraction["directives"][0]["responsible_entities"] = ["BBMP", "BWSSB"]
+    extraction["directives"][0]["responsible_entity"] = "BBMP, BWSSB"
+
+    with patch("services.job_service.run_extraction", return_value=extraction), patch(
+        "services.action_plan_service.generate_action_plan", side_effect=_fallback_plan
+    ):
+        res = tc.post(
+            "/api/cases/upload",
+            files={"file": ("edit_sync.pdf", pdf_path.read_bytes(), "application/pdf")},
+        )
+    assert res.status_code == 202
+    job = tc.get(f"/api/jobs/{res.json()['job_id']}").json()
+    case_id = job["case_id"]
+    dir_id = tc.get(f"/api/review/{case_id}").json()["directives"][0]["id"]
+
+    # Confirm initial multi-entity + receipt_of_copy anchor before editing
+    before = tc.get(f"/api/review/{case_id}").json()["directives"][0]
+    assert len(before["responsible_entities"]) == 2
+    assert before["deadline_anchor"] == "receipt_of_copy"
+
+    # Update responsible_entity and deadline to concrete ISO date -> both sync cleanly
+    edit_res = tc.patch(
+        f"/api/review/{dir_id}/edit",
+        json={
+            "reviewer_id": "judge_edit",
+            "corrected_value": {
+                "responsible_entity": "KSPCB",
+                "deadline": "2026-08-15",
+            },
+        },
+    )
+    assert edit_res.status_code == 200
+    reloaded = tc.get(f"/api/review/{case_id}").json()["directives"][0]
+    assert reloaded["responsible_entity"] == "KSPCB"
+    assert reloaded["responsible_entities"] == ["KSPCB"]
+    assert reloaded["deadline"] == "2026-08-15"
+    assert reloaded["deadline_anchor"] == "explicit_date"
+
+    # Clear both responsible_entity and deadline -> no stale array or anchor remains
+    clear_res = tc.patch(
+        f"/api/review/{dir_id}/edit",
+        json={
+            "reviewer_id": "judge_clear",
+            "corrected_value": {
+                "responsible_entity": None,
+                "deadline": None,
+            },
+        },
+    )
+    assert clear_res.status_code == 200
+    cleared = tc.get(f"/api/review/{case_id}").json()["directives"][0]
+    assert cleared["responsible_entity"] is None
+    assert cleared["responsible_entities"] == []
+    assert cleared["deadline"] is None
+    assert cleared["deadline_anchor"] == "none"
+
+
+def test_hybrid_upload_passes_vision_pages_and_skips_repair_for_vision_directive(client):
+    tc, tmp_path, _ = client
+    pdf_path = tmp_path / "hybrid_skip.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1_text = (
+        "IN THE HIGH COURT OF KARNATAKA AT BENGALURU. WP-HYBRID-1 OF 2026. "
+        "Header recitals and appearances on page one exceeding eighty non-whitespace characters."
+    )
+    p1.insert_textbox(pymupdf.Rect(50, 50, 540, 300), p1_text)
+    p2 = doc.new_page()
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 500, 700), 0)
+    pix.set_rect(pix.irect, (180, 180, 180))
+    p2.insert_image(pymupdf.Rect(10, 10, 580, 820), stream=pix.tobytes("png"))
+    doc.save(str(pdf_path))
+    doc.close()
+
+    hybrid_extract = _fake_extraction(
+        "WP-HYBRID-1",
+        "within 4 weeks",
+        page_text=p1_text,
+        source_quote="Complete desilting of storm water drains shown on scanned page two",
+        claimed_page=2,
+    )
+    hybrid_extract["page_count"] = 2
+    hybrid_extract["pages_text"] = [p1_text, ""]
+    hybrid_extract["extraction_mode"] = "hybrid"
+    hybrid_extract["vision_pages"] = [2]
+    hybrid_extract["assigned_vision_pages"] = [2]
+
+    with patch("services.job_service.run_extraction", return_value=hybrid_extract), patch(
+        "services.job_service.run_targeted_repair"
+    ) as repair_mock, patch(
+        "services.action_plan_service.generate_action_plan", side_effect=_fallback_plan
+    ):
+        res = tc.post(
+            "/api/cases/upload",
+            files={"file": ("hybrid_skip.pdf", pdf_path.read_bytes(), "application/pdf")},
+        )
+    assert res.status_code == 202
+    assert repair_mock.call_count == 0
+    job = tc.get(f"/api/jobs/{res.json()['job_id']}").json()
+    assert job["quotes_ungrounded"] == 0
+    assert job["status"] == "completed"
+    directive = tc.get(f"/api/review/{job['case_id']}").json()["directives"][0]
+    assert directive["grounding_status"] == "skipped"
+    assert "vision" in directive["grounding_note"].lower()
+
+
+def test_upload_dedup_runs_in_threadpool(client):
+    from starlette.concurrency import run_in_threadpool as real_run_in_threadpool
+
+    tc, tmp_path, _ = client
+    pdf_text = "WP-THREADPOOL: BBMP shall complete compliance immediately."
+    pdf_path = tmp_path / "threadpool.pdf"
+    _make_sample_pdf(pdf_path, pdf_text)
+
+    dispatched_names: list[str] = []
+
+    async def _spy_run_in_threadpool(func, *args, **kwargs):
+        dispatched_names.append(getattr(func, "__name__", repr(func)))
+        return await real_run_in_threadpool(func, *args, **kwargs)
+
+    with patch(
+        "routes.ingestion_routes.run_in_threadpool",
+        side_effect=_spy_run_in_threadpool,
+    ), patch(
+        "services.job_service.run_extraction",
+        return_value=_fake_extraction("WP-THREADPOOL", "within 5 days", page_text=pdf_text),
+    ), patch("services.action_plan_service.generate_action_plan", side_effect=_fallback_plan):
+        res = tc.post(
+            "/api/cases/upload",
+            files={"file": ("threadpool.pdf", pdf_path.read_bytes(), "application/pdf")},
+        )
+    assert res.status_code == 202
+    assert "inspect_pdf_pages" in dispatched_names
+    assert "_dedup_or_create_upload_job" in dispatched_names

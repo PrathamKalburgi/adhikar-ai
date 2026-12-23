@@ -401,11 +401,21 @@ def execute_ingestion_job(
             page_numbers = [p.page_number for p in inspection.pages]
 
         directives = normalized_data.get("directives") or []
+        vision_pages = (
+            raw_extraction["assigned_vision_pages"]
+            if "assigned_vision_pages" in raw_extraction
+            else (
+                getattr(inspection, "vision_pages", None)
+                if extraction_mode == "hybrid"
+                else None
+            )
+        )
         grounding = ground_directives_against_pdf(
             directives,
             pages_text=pages_text,
             extraction_mode=extraction_mode,
             page_numbers=page_numbers,
+            vision_pages=vision_pages,
         )
 
         # Stage 4.5: Targeted self-repair pass (at most once)
@@ -489,6 +499,7 @@ def execute_ingestion_job(
                     pages_text=pages_text,
                     extraction_mode=extraction_mode,
                     page_numbers=page_numbers,
+                    vision_pages=vision_pages,
                 )
                 if is_empty_order:
                     repaired_directives = len(directives)

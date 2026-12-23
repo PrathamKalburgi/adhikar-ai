@@ -28,6 +28,28 @@ _MIN_QUOTE_CHARS = 10
 _TOP_K_CANDIDATES = 8
 _BOUNDARY_LEFT_WORDS = 3
 _BOUNDARY_RIGHT_WORDS = 4
+_VISION_PAGE_TEXT_THRESHOLD = 250
+
+_NUMERIC_UNIT_FOLLOWERS = frozenset(
+    {
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "hour",
+        "hours",
+        "no",
+        "crore",
+        "lakh",
+        "lakhs",
+        "percent",
+        "%",
+    }
+)
 
 _POLARITY_KEEP_TOKENS = frozenset(
     {
@@ -224,12 +246,18 @@ def _extract_polarity_tokens_from_words(words: list[str]) -> set[str]:
 
 
 def _extract_significant_numbers_from_words(words: list[str]) -> set[str]:
-    """Extract numeric tokens with len >= 2 or preceded by currency marker rs/inr."""
+    """Extract numeric tokens with len >= 2, preceded by rs/inr, or followed by deadline/order units."""
     sig: set[str] = set()
+    n = len(words)
     for idx, word in enumerate(words):
         prev_tok = words[idx - 1] if idx > 0 else ""
+        next_tok = words[idx + 1] if idx + 1 < n else ""
         for num in _DIGITS_RE.findall(word):
-            if len(num) >= 2 or prev_tok in {"rs", "inr"}:
+            if (
+                len(num) >= 2
+                or prev_tok in {"rs", "inr"}
+                or next_tok in _NUMERIC_UNIT_FOLLOWERS
+            ):
                 sig.add(num)
     return sig
 
@@ -524,6 +552,7 @@ def ground_directives_against_pdf(
     pages_text: list[str],
     extraction_mode: str = "text",
     page_numbers: Optional[list[int]] = None,
+    vision_pages: Optional[set[int] | list[int]] = None,
 ) -> GroundingStats:
     """Verify every extracted directive's quote and source_page against real PDF text.
 
@@ -567,6 +596,7 @@ def ground_directives_against_pdf(
             cross_windows.append((p_curr, p_next, win_prep))
 
     page_to_idx = {page_num: idx for idx, page_num in enumerate(actual_pages)}
+    vision_page_set: set[int] = set(vision_pages) if vision_pages else set()
 
     for directive in directives:
         quote_raw = (directive.get("source_quote") or "").strip()
@@ -596,6 +626,26 @@ def ground_directives_against_pdf(
             else None
         )
         claimed_idx = page_to_idx.get(claimed_page) if claimed_page is not None else None
+
+        if claimed_page is not None and claimed_page in vision_page_set:
+            page_non_ws = (
+                len("".join(pages_text[claimed_idx].split()))
+                if claimed_idx is not None
+                else 0
+            )
+            if page_non_ws < _VISION_PAGE_TEXT_THRESHOLD:
+                directive["grounding_status"] = "skipped"
+                directive["grounding_note"] = (
+                    f"Page {claimed_page} was extracted via multimodal vision "
+                    "(empty or insufficient text layer); verify quote manually."
+                )
+                _append_ambiguity_reason(
+                    directive,
+                    f"Multimodal vision extraction on page {claimed_page}; "
+                    "source quote was not text-verified.",
+                )
+                stats.skipped += 1
+                continue
 
         # 1. Exact full-quote containment on claimed page N (and adjacent [N-1..N+1] cross-page windows)
         exact_reject_reason: Optional[str] = None

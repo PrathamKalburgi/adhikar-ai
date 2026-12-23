@@ -350,11 +350,21 @@ def run_single_pdf(pdf_path: Path) -> dict[str, Any]:
         page_numbers = [p.page_number for p in inspection.pages]
 
     directives = normalized.get("directives") or []
+    vision_pages = (
+        raw["assigned_vision_pages"]
+        if "assigned_vision_pages" in raw
+        else (
+            getattr(inspection, "vision_pages", None)
+            if extraction_mode == "hybrid"
+            else None
+        )
+    )
     grounding = ground_directives_against_pdf(
         directives,
         pages_text=pages_text,
         extraction_mode=extraction_mode,
         page_numbers=page_numbers,
+        vision_pages=vision_pages,
     )
 
     # Targeted self-repair pass mirroring services.job_service.execute_ingestion_job
@@ -422,6 +432,7 @@ def run_single_pdf(pdf_path: Path) -> dict[str, Any]:
                 pages_text=pages_text,
                 extraction_mode=extraction_mode,
                 page_numbers=page_numbers,
+                vision_pages=vision_pages,
             )
             if is_empty_order:
                 repaired_directives = len(directives)

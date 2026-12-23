@@ -106,6 +106,7 @@ def approve_directive(
                 raw_entity = corrected_value["responsible_entity"]
                 new_entity = raw_entity.strip() if isinstance(raw_entity, str) and raw_entity.strip() else None
                 directive.responsible_entity = new_entity
+                directive.responsible_entities = [new_entity] if new_entity else None
                 if directive.action_plan and new_entity:
                     directive.action_plan.department = new_entity
                 applied_changes["responsible_entity"] = new_entity
@@ -114,6 +115,7 @@ def approve_directive(
                 raw_deadline = corrected_value["deadline"]
                 if raw_deadline is None or (isinstance(raw_deadline, str) and not raw_deadline.strip()):
                     directive.deadline = None
+                    directive.deadline_anchor = "none"
                     applied_changes["deadline"] = None
                 else:
                     parsed = parse_iso_date(raw_deadline)
@@ -122,6 +124,7 @@ def approve_directive(
                             f"Invalid deadline '{raw_deadline}'. Expected YYYY-MM-DD."
                         )
                     directive.deadline = parsed
+                    directive.deadline_anchor = "explicit_date"
                     applied_changes["deadline"] = parsed.isoformat()
                 if directive.action_plan:
                     directive.action_plan.timeline_days = compute_timeline_days(

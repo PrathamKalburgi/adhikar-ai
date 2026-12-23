@@ -152,6 +152,75 @@ def _safe_unlink(path: Path) -> None:
             logger.warning("Failed to remove temporary upload %s", path)
 
 
+def _dedup_or_create_upload_job(
+    db: Session,
+    *,
+    pdf_sha256: str,
+    force: bool,
+    original_name: str,
+    rel_path: str,
+    gemini_api_key: str,
+) -> tuple[Optional[JSONResponse], Optional[IngestionJob]]:
+    with _DEDUP_LOCK:
+        if not force:
+            existing = db.query(Case).filter(Case.pdf_sha256 == pdf_sha256).first()
+            if existing:
+                return (
+                    JSONResponse(
+                        status_code=status.HTTP_200_OK,
+                        content={
+                            "message": f"Identical PDF is already imported as {existing.case_number}.",
+                            "case_id": existing.id,
+                            "case_number": existing.case_number,
+                            "status": "already_exists",
+                            "directives_count": len(existing.directives or []),
+                            "pdf_sha256": pdf_sha256,
+                        },
+                    ),
+                    None,
+                )
+
+            existing_job = (
+                db.query(IngestionJob)
+                .filter(
+                    IngestionJob.status.in_(("queued", "running")),
+                    IngestionJob.pdf_sha256 == pdf_sha256,
+                )
+                .first()
+            )
+            if existing_job:
+                return (
+                    JSONResponse(
+                        status_code=status.HTTP_200_OK,
+                        content={
+                            "message": "Extraction for an identical PDF is already in progress.",
+                            "job_id": existing_job.id,
+                            "status": "already_queued",
+                            "stage": existing_job.stage,
+                            "progress_pct": existing_job.progress_pct,
+                            "pdf_sha256": existing_job.pdf_sha256 or pdf_sha256,
+                        },
+                    ),
+                    None,
+                )
+
+        if not gemini_api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="GEMINI_API_KEY is not configured. Add it to backend/.env to run extraction.",
+            )
+
+        job = create_ingestion_job(
+            db,
+            source="upload",
+            source_ref=original_name,
+            pdf_path=rel_path,
+            pdf_filename=original_name,
+            pdf_sha256=pdf_sha256,
+        )
+        return None, job
+
+
 @router.post("/api/extract/{case_id}", status_code=status.HTTP_202_ACCEPTED)
 def trigger_mock_extraction(
     case_id: str,
@@ -307,61 +376,16 @@ async def upload_and_process_pdf(
         except PDFParseError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        dedup_response: Optional[JSONResponse] = None
         rel_path = _relative_storage_path(dest_path)
-        job: Optional[IngestionJob] = None
-
-        with _DEDUP_LOCK:
-            if not force:
-                existing = db.query(Case).filter(Case.pdf_sha256 == pdf_sha256).first()
-                if existing:
-                    dedup_response = JSONResponse(
-                        status_code=status.HTTP_200_OK,
-                        content={
-                            "message": f"Identical PDF is already imported as {existing.case_number}.",
-                            "case_id": existing.id,
-                            "case_number": existing.case_number,
-                            "status": "already_exists",
-                            "directives_count": len(existing.directives or []),
-                            "pdf_sha256": pdf_sha256,
-                        },
-                    )
-                else:
-                    existing_job = (
-                        db.query(IngestionJob)
-                        .filter(
-                            IngestionJob.status.in_(("queued", "running")),
-                            IngestionJob.pdf_sha256 == pdf_sha256,
-                        )
-                        .first()
-                    )
-                    if existing_job:
-                        dedup_response = JSONResponse(
-                            status_code=status.HTTP_200_OK,
-                            content={
-                                "message": "Extraction for an identical PDF is already in progress.",
-                                "job_id": existing_job.id,
-                                "status": "already_queued",
-                                "stage": existing_job.stage,
-                                "progress_pct": existing_job.progress_pct,
-                                "pdf_sha256": existing_job.pdf_sha256 or pdf_sha256,
-                            },
-                        )
-
-            if dedup_response is None:
-                if not settings.gemini_api_key:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="GEMINI_API_KEY is not configured. Add it to backend/.env to run extraction.",
-                    )
-                job = create_ingestion_job(
-                    db,
-                    source="upload",
-                    source_ref=original_name,
-                    pdf_path=rel_path,
-                    pdf_filename=original_name,
-                    pdf_sha256=pdf_sha256,
-                )
+        dedup_response, job = await run_in_threadpool(
+            _dedup_or_create_upload_job,
+            db,
+            pdf_sha256=pdf_sha256,
+            force=force,
+            original_name=original_name,
+            rel_path=rel_path,
+            gemini_api_key=settings.gemini_api_key,
+        )
 
         if dedup_response is not None:
             _safe_unlink(dest_path)

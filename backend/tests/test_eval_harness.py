@@ -371,6 +371,7 @@ def test_run_single_pdf_passes_page_numbers_and_runs_targeted_repair(tmp_path: P
         truncated=True,
         is_scanned=False,
         pages_text=["page 1 text", "page 10 text"],
+        vision_pages=[],
         pages=[
             SimpleNamespace(page_number=1, text="page 1 text"),
             SimpleNamespace(page_number=10, text="page 10 text"),
@@ -410,9 +411,11 @@ def test_run_single_pdf_passes_page_numbers_and_runs_targeted_repair(tmp_path: P
     }
 
     grounding_calls: list[list[int] | None] = []
+    grounding_vision_calls: list[object] = []
 
-    def fake_ground(directives, *, pages_text, extraction_mode, page_numbers=None):
+    def fake_ground(directives, *, pages_text, extraction_mode, page_numbers=None, vision_pages=None):
         grounding_calls.append(page_numbers)
+        grounding_vision_calls.append(vision_pages)
         stats = SimpleNamespace(verified=0, relocated=0, ungrounded=0, skipped=0)
         for d in directives:
             if d.get("source_quote") == "wrong quote not in pdf":
@@ -452,6 +455,7 @@ def test_run_single_pdf_passes_page_numbers_and_runs_targeted_repair(tmp_path: P
         entry = bp.run_single_pdf(fake_pdf)
 
     assert grounding_calls == [[1, 10], [1, 10]]
+    assert grounding_vision_calls == [None, None]
     metrics = entry["metrics"]
     assert metrics["truncated"] is True
     assert metrics["repaired_directives"] == 1
